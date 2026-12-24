@@ -70,12 +70,8 @@ impl EventListener for Events {
             Event::PtyWrite(t) => {
                 let _ = self.input.try_send(t.into_bytes());
             }
-            Event::ColorRequest(i, f) => {
-                let c = if i == 257 { 16 } else { 221 };
-                let _ = self.input.try_send(
-                    f(alacritty_terminal::vte::ansi::Rgb { r: c, g: c, b: c }).into_bytes(),
-                );
-            }
+            // ConPTY can deliver OSC color replies as keystrokes to the foreground CLI.
+            Event::ColorRequest(..) => {}
             _ => {}
         }
     }
@@ -856,6 +852,16 @@ mod tests {
         c.wheel(-120, PAD + CW, PAD + CH);
         assert_eq!(rx.try_recv().unwrap(), b"\x1b[<64;2;2M");
         assert_eq!(rx.try_recv().unwrap(), b"\x1b[<65;2;2M");
+    }
+    #[test]
+    fn color_queries_do_not_inject_keys_into_conpty() {
+        let (input, rx) = mpsc::sync_channel(8);
+        let (titles, _) = mpsc::channel();
+        let mut term = Term::new(Config::default(), &Size(80, 24), Events { input, titles });
+        let mut parser: Processor = Processor::new();
+        parser.advance(&mut term, b"\x1b]10;?\x07\x1b]11;?\x07\x1b[6n");
+        assert_eq!(rx.try_recv().unwrap(), b"\x1b[1;1R");
+        assert!(rx.try_recv().is_err());
     }
     #[test]
     fn launcher_edits_only_untouched_commands() {

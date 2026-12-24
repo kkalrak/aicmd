@@ -4,7 +4,7 @@ Windows용 분할 터미널입니다. 양쪽에 PowerShell을 열고 오른쪽 �
 
 ## 실행
 
-빌드한 `dist\aicmd.exe` 하나를 원하는 위치에 복사하세요. 작업할 폴더에서 실행하면 두 패널이 그 폴더에서 시작합니다.
+`dist` 폴더 전체를 원하는 위치에 복사하세요. `aicmd.exe`와 같은 폴더에 `conpty.dll`과 `OpenConsole.exe`가 있어야 일부 Windows 10 환경에서 OpenCode 종료 시 발생하는 콘솔 충돌을 피할 수 있습니다. 작업할 폴더에서 실행하면 두 패널이 그 폴더에서 시작합니다.
 
 ```powershell
 .\dist\aicmd.exe codex
@@ -74,7 +74,7 @@ Enter로 에이전트를 실행하면 CLI가 같은 실행 파일을 `--mcp` 모
 
 ## 빌드 및 검사
 
-Windows x64, Rust MSVC 도구 체인과 Visual Studio C++ 빌드 도구가 필요합니다.
+Windows x64, Rust MSVC 도구 체인과 Visual Studio C++ 빌드 도구가 필요합니다. Build.ps1은 첫 빌드에서 NuGet의 Microsoft.Windows.Console.ConPTY 패키지를 받아 SHA-256을 확인한 뒤 x64 파일과 라이선스를 `dist`에 복사합니다.
 
 ```powershell
 .\Build.ps1 -Test

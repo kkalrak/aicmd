@@ -26,13 +26,21 @@ fn wake() {
     let h = ROOT.load(Ordering::Relaxed);
     if h != 0 && !QUEUED.swap(true, Ordering::AcqRel) {
         unsafe {
-            PostMessageW(h as HWND, WM_APP, 0, 0);
+            if PostMessageW(h as HWND, WM_APP, 0, 0) == 0 {
+                QUEUED.store(false, Ordering::Release);
+            }
         }
     }
 }
 unsafe extern "system" fn window(h: HWND, m: u32, w: usize, l: isize) -> isize {
     unsafe {
         match m {
+            // Popup menus and window drags dispatch messages outside App::handle.
+            // The outer loop drains output on return from either modal loop.
+            WM_APP => {
+                QUEUED.store(false, Ordering::Release);
+                0
+            }
             WM_SIZE => {
                 PostMessageW(h, WM_APP + 1, 0, 0);
                 0
@@ -440,9 +448,6 @@ impl App {
                 .any(|p| p.input(msg));
         }
         match msg.message {
-            WM_APP => {
-                QUEUED.store(false, Ordering::Release);
-            }
             m if m == WM_APP + 1 => self.layout(),
             m if m == WM_APP + 2 => self.draw(),
             m if m == WM_APP + 3 => self.focus(),
@@ -587,6 +592,13 @@ fn main() {
     } else if let Err(e) = run() {
         alert(&e.to_string())
     }
+}
+#[test]
+fn nested_dispatch_releases_output_notification() {
+    QUEUED.store(true, Ordering::Release);
+    // A modal menu dispatches directly to the window procedure.
+    unsafe { window(null_mut(), WM_APP, 0, 0) };
+    assert!(!QUEUED.load(Ordering::Acquire));
 }
 #[test]
 fn launcher_hit_regions() {
