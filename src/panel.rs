@@ -329,6 +329,17 @@ impl Console {
                 Err(_) => return false,
             }
         }
+        // An interrupted TUI can exit without ending its synchronized update.
+        // Flush the buffered PowerShell prompt even if the PTY goes quiet.
+        if self
+            .parser
+            .sync_timeout()
+            .sync_timeout()
+            .is_some_and(|at| Instant::now() >= at)
+        {
+            self.parser.stop_sync(&mut self.term);
+            *dirty = true;
+        }
         while let Ok(t) = self.titles.try_recv() {
             if t.contains("AiLauncherReady|") {
                 self.ready = true;
@@ -575,15 +586,21 @@ impl Panel {
             self.dirty = false;
         }
         let c = self.console.as_ref()?;
-        if c.feedback.is_some() {
-            return Some(Instant::now() + Duration::from_millis(40));
-        }
-        let w = c.pending.as_ref()?;
-        Some(if c.ready && (w.was_busy || w.revision.is_none()) {
-            w.deadline.min(c.last_output + Duration::from_millis(45))
-        } else {
-            w.deadline
-        })
+        let feedback = c
+            .feedback
+            .as_ref()
+            .map(|_| Instant::now() + Duration::from_millis(40));
+        let pending = c.pending.as_ref().map(|w| {
+            if c.ready && (w.was_busy || w.revision.is_none()) {
+                w.deadline.min(c.last_output + Duration::from_millis(45))
+            } else {
+                w.deadline
+            }
+        });
+        [feedback, pending, c.parser.sync_timeout().sync_timeout()]
+            .into_iter()
+            .flatten()
+            .min()
     }
     fn paint(&mut self) {
         if let Some(c) = &self.console {
@@ -699,13 +716,19 @@ impl Panel {
             && msg.wParam == VK_C as usize
             && unsafe { GetKeyState(VK_CONTROL as i32) < 0 };
         if copy_key || (matches!(msg.message, WM_CHAR | INPUT_CHAR) && msg.wParam == 3) {
-            if let Some(text) = c.term.selection_to_string() {
+            if msg.lParam & (1 << 30) != 0 {
+                return true;
+            }
+            if let Some(text) = c.term.selection_to_string().filter(|s| !s.is_empty()) {
                 copy(self.hwnd, &text);
+                c.term.selection = None;
                 return true;
             }
-            if copy_key && unsafe { GetKeyState(VK_SHIFT as i32) < 0 } {
-                return true;
+            // Forward each press immediately, without a second WM_CHAR from TranslateMessage.
+            if !copy_key || unsafe { GetKeyState(VK_SHIFT as i32) >= 0 } {
+                c.send("\x03");
             }
+            return true;
         }
         match msg.message {
             WM_CHAR | INPUT_CHAR if msg.wParam == 8 => {
@@ -852,6 +875,26 @@ mod tests {
         c.wheel(-120, PAD + CW, PAD + CH);
         assert_eq!(rx.try_recv().unwrap(), b"\x1b[<64;2;2M");
         assert_eq!(rx.try_recv().unwrap(), b"\x1b[<65;2;2M");
+    }
+    #[test]
+    fn interrupted_update_releases_launcher_prompt() {
+        let session = Session::new().unwrap();
+        let mut c = start(&session);
+        c.ready = false;
+        c.parser.advance(
+            &mut c.term,
+            b"\x1b[?2026h\x1b]0;AiLauncherReady|9\x07PS recovered>",
+        );
+        let deadline = c.parser.sync_timeout().sync_timeout().unwrap();
+        assert!(!c.ready);
+        thread::sleep(
+            deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(10),
+        );
+        let mut dirty = false;
+        assert!(c.poll(&mut dirty));
+        assert!(c.ready && dirty);
+        assert!(c.screen()["lines"].to_string().contains("PS recovered>"));
+        assert!(c.parser.sync_timeout().sync_timeout().is_none());
     }
     #[test]
     fn color_queries_do_not_inject_keys_into_conpty() {
