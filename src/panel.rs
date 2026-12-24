@@ -1013,9 +1013,20 @@ mod tab_tests {
             drag: false,
             timer: None,
         };
-        app.add(4).unwrap();
+        app.add(crate::startup_kind(None)).unwrap();
         app.tabs[0].ratio = 400;
-        app.add(4).unwrap();
+        assert!(app.handle(&MSG {
+            hwnd: h,
+            message: WM_LBUTTONDOWN,
+            lParam: (16 << 16) | 200,
+            ..Default::default()
+        }));
+        assert_eq!(app.tabs.len(), 2);
+        assert_eq!(app.active, 1);
+        for tab in &app.tabs {
+            assert_eq!(tab.kind, crate::POWERSHELL);
+            assert!(tab.panes[0].queued.is_none());
+        }
         until(&mut app, |a| {
             a.tabs
                 .iter()

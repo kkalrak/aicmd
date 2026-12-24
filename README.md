@@ -1,17 +1,18 @@
 # AiCmd
 
-Windows용 분할 터미널입니다. 양쪽에 PowerShell을 열고 오른쪽 입력 줄에 에이전트 실행 명령을 미리 넣습니다. 명령을 확인하거나 수정한 뒤 Enter를 누르면 실행됩니다.
+Windows용 분할 터미널입니다. 기본으로 양쪽에 빈 PowerShell 프롬프트가 열립니다. 오른쪽 상단에서 에이전트를 선택하면 실행 명령이 입력됩니다. 명령을 확인하거나 수정한 뒤 Enter를 누르면 실행됩니다.
 
 ## 실행
 
 `dist` 폴더 전체를 원하는 위치에 복사하세요. `aicmd.exe`와 같은 폴더에 `conpty.dll`과 `OpenConsole.exe`가 있어야 일부 Windows 10 환경에서 OpenCode 종료 시 발생하는 콘솔 충돌을 피할 수 있습니다. 작업할 폴더에서 실행하면 두 패널이 그 폴더에서 시작합니다.
 
 ```powershell
+.\dist\aicmd.exe
 .\dist\aicmd.exe codex
 .\dist\aicmd.exe claude
 ```
 
-인수 없이 실행하면 PATH에서 Codex, Claude, OpenCode, Pi 순으로 처음 발견한 CLI의 명령을 표시합니다. 설치된 CLI가 없거나 `powershell`을 지정하면 빈 입력 줄로 시작합니다.
+인수 없이 실행하거나 `powershell`을 지정하면 PowerShell로 시작합니다. `codex`, `claude`, `opencode`, `pi`를 지정하면 첫 탭 오른쪽에 해당 에이전트의 명령을 미리 입력합니다.
 
 ## 자동 승인
 
@@ -29,7 +30,8 @@ Windows용 분할 터미널입니다. 양쪽에 PowerShell을 열고 오른쪽 �
 | 조작 | 기능 |
 | --- | --- |
 | 오른쪽 상단 Codex / Claude / OPCode / Pi | 현재 탭 오른쪽에 명령만 입력합니다. OPCode는 OpenCode용이며 설치되지 않은 CLI는 회색으로 표시됩니다. |
-| 상단 ＋ 또는 Ctrl+Shift+T | 새 탭의 CLI 선택 |
+| 상단 ＋ 클릭 또는 Ctrl+Shift+T | 빈 PowerShell 탭을 바로 엽니다. |
+| 상단 ＋ 오른쪽 클릭 | 새 탭에서 사용할 PowerShell 또는 에이전트를 선택합니다. |
 | Ctrl+Tab / Ctrl+Shift+Tab | 다음 탭 / 이전 탭 |
 | 탭의 × 또는 Ctrl+Shift+W | 탭과 자식 프로세스 종료 |
 | 가운데 경계선 드래그 | 좌우 폭 조정 |

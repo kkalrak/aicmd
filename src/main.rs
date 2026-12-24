@@ -74,6 +74,12 @@ struct Tab {
     kind: usize,
 }
 const LAUNCH_LABELS: [&str; 4] = ["Codex", "Claude", "OPCode", "Pi"];
+const POWERSHELL: usize = LAUNCH_LABELS.len();
+
+fn startup_kind(arg: Option<&str>) -> usize {
+    arg.and_then(|s| NAMES.iter().position(|name| name.eq_ignore_ascii_case(s)))
+        .unwrap_or(POWERSHELL)
+}
 fn installed(i: usize) -> bool {
     static AVAILABLE: std::sync::OnceLock<[bool; 4]> = std::sync::OnceLock::new();
     AVAILABLE.get_or_init(|| std::array::from_fn(|n| agent::find(NAMES[n]).is_some()))[i]
@@ -296,7 +302,7 @@ impl App {
             Panel::new(self.h, self.inst, session.command(true)?)?,
             Panel::new(self.h, self.inst, session.command(false)?)?,
         ];
-        if kind < 4 {
+        if kind != POWERSHELL {
             panes[0].prefill(kind);
         }
         self.tabs.push(Tab {
@@ -333,11 +339,17 @@ impl App {
         self.layout();
         self.focus();
     }
+    fn new_tab(&mut self) {
+        if let Err(e) = self.add(POWERSHELL) {
+            alert(&e.to_string());
+        }
+    }
     fn menu(&mut self, x: i32) {
         unsafe {
             let menu = CreatePopupMenu();
-            for (i, name) in NAMES.iter().enumerate() {
-                let flags = if i == 4 || agent::find(name).is_some() {
+            for i in std::iter::once(POWERSHELL).chain(0..POWERSHELL) {
+                let name = NAMES[i];
+                let flags = if i == POWERSHELL || installed(i) {
                     MF_STRING
                 } else {
                     MF_GRAYED
@@ -431,7 +443,7 @@ impl App {
                     return true;
                 }
                 VK_T if ctrl && shift => {
-                    self.menu(8);
+                    self.new_tab();
                     return true;
                 }
                 VK_W if ctrl && shift => {
@@ -457,11 +469,17 @@ impl App {
                 }
                 self.timer = None;
             }
-            WM_LBUTTONDOWN if y < 34 => {
+            WM_LBUTTONDOWN | WM_RBUTTONUP if y < 34 => {
                 let (first, w) = self.strip();
                 let i = first + (x / w).max(0) as usize;
                 if i >= self.tabs.len() || (x / w + 1) * w > self.rect().right - 36 {
-                    self.menu(x);
+                    if msg.message == WM_RBUTTONUP {
+                        self.menu(x);
+                    } else {
+                        self.new_tab();
+                    }
+                } else if msg.message == WM_RBUTTONUP {
+                    return false;
                 } else if x % w >= w - 23 {
                     self.close(i);
                 } else {
@@ -561,15 +579,7 @@ fn run() -> anyhow::Result<()> {
             drag: false,
             timer: None,
         };
-        let kind = std::env::args()
-            .nth(1)
-            .and_then(|s| NAMES.iter().position(|name| name.eq_ignore_ascii_case(&s)))
-            .unwrap_or_else(|| {
-                NAMES[..4]
-                    .iter()
-                    .position(|n| agent::find(n).is_some())
-                    .unwrap_or(4)
-            });
+        let kind = startup_kind(std::env::args().nth(1).as_deref());
         app.add(kind)?;
         ShowWindow(h, SW_SHOW);
         app.focus();
@@ -591,6 +601,14 @@ fn main() {
         let _ = mcp::run();
     } else if let Err(e) = run() {
         alert(&e.to_string())
+    }
+}
+#[test]
+fn startup_defaults_to_powershell() {
+    assert_eq!(NAMES[startup_kind(None)], "PowerShell");
+    assert_eq!(NAMES[startup_kind(Some("unknown"))], "PowerShell");
+    for (i, name) in NAMES.iter().enumerate() {
+        assert_eq!(startup_kind(Some(&name.to_lowercase())), i);
     }
 }
 #[test]
