@@ -70,7 +70,7 @@ Enter로 에이전트를 실행하면 CLI가 같은 실행 파일을 `--mcp` 모
 빌드처럼 완료를 기다릴 때는 `shell_run`을 사용합니다. `event`가 `timeout`이고 `running`이 참이면 반환된 `command_id`를 사용해 `shell_wait`을 호출합니다. 예를 들어 명령 ID가 3이면 `{"command_id":3}`을 전달합니다. 완료된 경우 `event`는 `completed`입니다. 다른 명령으로 바뀌면 오류를 반환합니다.
 
 입력이 필요한 프로그램은 `shell_run`에 `"timeout_ms":1000`을 지정하세요. 다음 화면을 기다릴 때는 `shell_wait`에 `{"until":"change","revision":"직전 응답의 revision 값"}`을 전달합니다. 호출 사이에 이미 화면이 바뀌었다면 바로 `changed`를 반환합니다. 대기 시간 동안 같은 탭의 MCP 호출은 순차 처리됩니다. 시간이 만료되면 최신 화면을 반환하며, 이후 결과는 다시 `shell_wait`으로 받을 수 있습니다.
-- PowerShell의 PSReadLine과 F12 키를 명령 전달에 사용합니다. PowerShell 7이 있으면 우선 사용합니다. OpenCode와 Pi는 설치된 버전에서 연동 확인이 필요합니다. Pi는 `registerMcpServer` 확장 API를 사용합니다.
+- PowerShell의 PSReadLine과 F12 키를 명령 전달에 사용합니다. PowerShell 7이 있으면 우선 사용합니다. OpenCode 1.19.6과 Pi 1.10.0에서 CLI와 AiCmd MCP 서버가 시작되는 것을 확인했습니다. Pi는 `registerMcpServer` 확장 API를 사용합니다.
 
 ## 빌드 및 검사
 

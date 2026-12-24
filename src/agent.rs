@@ -61,7 +61,8 @@ impl Session {
         fs::write(&file,json!({"mcpServers":{"aicmd":{"command":exe,"args":["--mcp"],"env":{"AICMD_TOKEN":"${AICMD_TOKEN}","AICMD_PIPE":"${AICMD_PIPE}"}}}}).to_string())?;
         cmd.env("AICMD_CLAUDE", file);
         let file = self.dir.join("opencode.json");
-        fs::write(&file,json!({"mcp":{"aicmd":{"type":"local","command":[exe,"--mcp"],"environment":{"AICMD_TOKEN":"{env:AICMD_TOKEN}","AICMD_PIPE":"{env:AICMD_PIPE}"}}}}).to_string())?;
+        // OpenCode expands environment placeholders before parsing JSON. Escape the pipe here.
+        fs::write(&file,json!({"mcp":{"aicmd":{"type":"local","command":[exe,"--mcp"],"environment":{"AICMD_TOKEN":"{env:AICMD_TOKEN}","AICMD_PIPE":self.pipe}}}}).to_string())?;
         cmd.env("OPENCODE_CONFIG", file);
         let file = self.dir.join("pi.mjs");
         fs::write(
@@ -83,4 +84,19 @@ impl Drop for Session {
         }
         let _ = fs::remove_dir(&self.dir);
     }
+}
+
+#[test]
+fn opencode_expansion_preserves_windows_pipe() {
+    let s = Session::new().unwrap();
+    let _cmd = s.command(true).unwrap();
+    let config = fs::read_to_string(s.dir.join("opencode.json")).unwrap();
+    assert!(!config.contains(&s.token));
+    let expanded = config
+        .replace("{env:AICMD_TOKEN}", &s.token)
+        .replace("{env:AICMD_PIPE}", &s.pipe);
+    let parsed: serde_json::Value = serde_json::from_str(&expanded).unwrap();
+    let env = &parsed["mcp"]["aicmd"]["environment"];
+    assert_eq!(env["AICMD_PIPE"], s.pipe);
+    assert_eq!(env["AICMD_TOKEN"], s.token);
 }
