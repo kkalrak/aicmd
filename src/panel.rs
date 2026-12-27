@@ -1015,12 +1015,7 @@ mod tab_tests {
         };
         app.add(crate::startup_kind(None)).unwrap();
         app.tabs[0].ratio = 400;
-        assert!(app.handle(&MSG {
-            hwnd: h,
-            message: WM_LBUTTONDOWN,
-            lParam: (16 << 16) | 200,
-            ..Default::default()
-        }));
+        assert!(app.shortcut(VK_T, true));
         assert_eq!(app.tabs.len(), 2);
         assert_eq!(app.active, 1);
         for tab in &app.tabs {
@@ -1059,7 +1054,9 @@ mod tab_tests {
             app.select(i % 2);
             app.tick();
             durations.push(start.elapsed());
-            let [agent, shell] = &app.tabs[app.active].panes;
+            let [agent, shell] = app.tabs[app.active].panes.as_slice() else {
+                panic!()
+            };
             let mut left = RECT::default();
             let mut right = RECT::default();
             unsafe {

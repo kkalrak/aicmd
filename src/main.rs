@@ -1,11 +1,14 @@
 #![windows_subsystem = "windows"]
 mod agent;
+mod browser;
+mod browser_mcp;
 mod job;
 mod mcp;
 mod panel;
 mod render;
 mod shell;
 use agent::{NAMES, Session};
+use browser::Browser;
 use panel::Panel;
 use std::{
     ptr::{null, null_mut},
@@ -52,6 +55,13 @@ unsafe extern "system" fn window(h: HWND, m: u32, w: usize, l: isize) -> isize {
                 PostMessageW(h, WM_APP + 2, 0, 0);
                 0
             }
+            WM_CTLCOLOREDIT => {
+                let dc = w as HDC;
+                SetTextColor(dc, 0xf6eee4);
+                SetBkColor(dc, 0x362b21);
+                SetDCBrushColor(dc, 0x362b21);
+                GetStockObject(DC_BRUSH) as isize
+            }
             WM_ERASEBKGND => 1,
             WM_SETFOCUS => {
                 PostMessageW(h, WM_APP + 3, 0, 0);
@@ -66,7 +76,8 @@ unsafe extern "system" fn window(h: HWND, m: u32, w: usize, l: isize) -> isize {
     }
 }
 struct Tab {
-    panes: [Panel; 2],
+    panes: Vec<Panel>,
+    browser: Option<Browser>,
     bridge: mcp::Bridge,
     session: Session,
     ratio: i32,
@@ -213,6 +224,9 @@ impl App {
                 },
                 if self.drag { 0xc1e76e } else { 0x362b21 },
             );
+            if let Some(b) = &self.tabs[self.active].browser {
+                b.draw(dc, split - 3);
+            }
             let mut x = 0;
             let cwd = std::env::current_dir().unwrap_or_default();
             let folder = cwd.file_name().unwrap_or_default().to_string_lossy();
@@ -231,11 +245,16 @@ impl App {
                 if selected {
                     fill(dc, RECT { bottom: 2, ..rect }, 0xc1e76e);
                 }
+                let title = if let Some(b) = &t.browser {
+                    b.tab_title(dc, x)
+                } else {
+                    format!(">_  {} · {}", NAMES[t.kind], folder)
+                };
                 label(
                     dc,
-                    &format!("{} · {}", NAMES[t.kind], folder),
+                    &title,
                     RECT {
-                        left: x + 11,
+                        left: x + if t.browser.is_some() { 30 } else { 11 },
                         right: x + w - 23,
                         ..rect
                     },
@@ -275,18 +294,35 @@ impl App {
         let t = &mut self.tabs[self.active];
         let split = r.right * t.ratio / 1000;
         let top = Launcher::new(split + 3, r.right).bottom;
-        t.panes[1].layout(0, 34, split - 3, r.bottom - 34);
+        if let Some(b) = &mut t.browser {
+            b.layout(split - 3, r.bottom);
+        } else {
+            t.panes[1].layout(0, 34, split - 3, r.bottom - 34);
+        }
         t.panes[0].layout(split + 3, top, r.right - split - 3, r.bottom - top);
         self.draw();
     }
     fn focus(&self) {
         let t = &self.tabs[self.active];
         unsafe {
-            SetFocus(t.panes[t.focus].hwnd);
+            if t.focus == 1
+                && let Some(b) = &t.browser
+            {
+                b.focus();
+            } else {
+                SetFocus(t.panes[t.focus].hwnd);
+            }
         }
     }
     fn select(&mut self, i: usize) {
         if let Ok([old, new]) = self.tabs.get_disjoint_mut([self.active, i]) {
+            if let Some(b) = &mut old.browser {
+                b.hide();
+            } else if new.browser.is_some() {
+                unsafe {
+                    ShowWindow(old.panes[1].hwnd, SW_HIDE);
+                }
+            }
             for (before, after) in old.panes.iter_mut().zip(&mut new.panes) {
                 before.transfer_view(after);
             }
@@ -296,21 +332,40 @@ impl App {
         self.focus();
     }
     fn add(&mut self, kind: usize) -> anyhow::Result<()> {
+        self.open(kind, false)
+    }
+    fn open(&mut self, kind: usize, web: bool) -> anyhow::Result<()> {
         let session = Session::new()?;
         let bridge = mcp::Bridge::new(&session.pipe, session.token.clone())?;
-        let mut panes = [
-            Panel::new(self.h, self.inst, session.command(true)?)?,
-            Panel::new(self.h, self.inst, session.command(false)?)?,
-        ];
+        let (mut panes, browser) = if web {
+            let env = self
+                .tabs
+                .iter()
+                .find_map(|t| t.browser.as_ref()?.environment());
+            let b = Browser::new(self.h, self.inst, env)?;
+            (
+                vec![Panel::new(self.h, self.inst, session.browser_command()?)?],
+                Some(b),
+            )
+        } else {
+            (
+                vec![
+                    Panel::new(self.h, self.inst, session.command(true)?)?,
+                    Panel::new(self.h, self.inst, session.command(false)?)?,
+                ],
+                None,
+            )
+        };
         if kind != POWERSHELL {
             panes[0].prefill(kind);
         }
         self.tabs.push(Tab {
             panes,
+            browser,
             bridge,
             session,
-            ratio: 500,
-            focus: 0,
+            ratio: if web { 700 } else { 500 },
+            focus: usize::from(web),
             kind,
         });
         self.select(self.tabs.len() - 1);
@@ -347,15 +402,8 @@ impl App {
     fn menu(&mut self, x: i32) {
         unsafe {
             let menu = CreatePopupMenu();
-            for i in std::iter::once(POWERSHELL).chain(0..POWERSHELL) {
-                let name = NAMES[i];
-                let flags = if i == POWERSHELL || installed(i) {
-                    MF_STRING
-                } else {
-                    MF_GRAYED
-                };
-                AppendMenuW(menu, flags, i + 1, wide(name).as_ptr());
-            }
+            AppendMenuW(menu, MF_STRING, 1, wide("Shell\tCtrl+Shift+T").as_ptr());
+            AppendMenuW(menu, MF_STRING, 2, wide("Browser\tCtrl+Shift+B").as_ptr());
             let mut pt = POINT { x, y: 34 };
             ClientToScreen(self.h, &mut pt);
             let id = TrackPopupMenu(
@@ -369,7 +417,7 @@ impl App {
             );
             DestroyMenu(menu);
             if id > 0
-                && let Err(e) = self.add(id as usize - 1)
+                && let Err(e) = self.open(POWERSHELL, id == 2)
             {
                 alert(&e.to_string());
             }
@@ -384,11 +432,20 @@ impl App {
                     t.focus = index;
                 }
             }
-            {
-                let b = &t.bridge;
-                for (req, reply) in b.requests.try_iter() {
+            if let Some(web) = &mut t.browser {
+                redraw |= web.poll(&mut t.focus);
+            }
+            for (req, reply) in t.bridge.requests.try_iter() {
+                if let Some(web) = &mut t.browser {
+                    web.request(req, reply);
+                } else {
                     t.panes[1].request(req, reply, &t.session.dir);
                 }
+            }
+            if let Some(web) = &mut t.browser
+                && let Some(at) = web.idle_deadline()
+            {
+                pending = Some(pending.map_or(at, |prev| prev.min(at)));
             }
             for p in &mut t.panes {
                 if let Some(at) = p.poll(i == self.active) {
@@ -421,6 +478,21 @@ impl App {
             self.timer = pending;
         }
     }
+    fn shortcut(&mut self, key: u16, shift: bool) -> bool {
+        let n = self.tabs.len();
+        match key {
+            VK_TAB => self.select((self.active + if shift { n - 1 } else { 1 }) % n),
+            VK_T if shift => self.new_tab(),
+            VK_B if shift => {
+                if let Err(e) = self.open(POWERSHELL, true) {
+                    alert(&e.to_string());
+                }
+            }
+            VK_W if shift => self.close(self.active),
+            _ => return false,
+        }
+        true
+    }
     fn handle(&mut self, msg: &MSG) -> bool {
         let x = msg.lParam as i16 as i32;
         let y = (msg.lParam >> 16) as i16 as i32;
@@ -428,29 +500,25 @@ impl App {
             let delta = (msg.wParam >> 16) as i16 as i32;
             for pane in &mut self.tabs[self.active].panes {
                 if pane.wheel_at(POINT { x, y }, delta) {
-                    break;
+                    return true;
                 }
             }
+            return false;
+        }
+        if msg.message == browser::SHORTCUT && msg.hwnd == self.h {
+            self.shortcut(msg.wParam as u16, msg.lParam != 0);
+            return true;
+        }
+        if let Some(b) = &mut self.tabs[self.active].browser
+            && b.handle(msg)
+        {
             return true;
         }
         if msg.message == WM_KEYDOWN {
             let ctrl = unsafe { GetKeyState(VK_CONTROL as i32) < 0 };
             let shift = unsafe { GetKeyState(VK_SHIFT as i32) < 0 };
-            let n = self.tabs.len();
-            match msg.wParam as u16 {
-                VK_TAB if ctrl => {
-                    self.select((self.active + if shift { n - 1 } else { 1 }) % n);
-                    return true;
-                }
-                VK_T if ctrl && shift => {
-                    self.new_tab();
-                    return true;
-                }
-                VK_W if ctrl && shift => {
-                    self.close(self.active);
-                    return true;
-                }
-                _ => {}
+            if ctrl && self.shortcut(msg.wParam as u16, shift) {
+                return true;
             }
         }
         if msg.hwnd != self.h {
@@ -473,10 +541,10 @@ impl App {
                 let (first, w) = self.strip();
                 let i = first + (x / w).max(0) as usize;
                 if i >= self.tabs.len() || (x / w + 1) * w > self.rect().right - 36 {
-                    if msg.message == WM_RBUTTONUP {
-                        self.menu(x);
-                    } else {
-                        self.new_tab();
+                    let plus =
+                        ((self.tabs.len() - first) as i32).min((self.rect().right - 36) / w) * w;
+                    if (plus..plus + 40).contains(&x) {
+                        self.menu(plus);
                     }
                 } else if msg.message == WM_RBUTTONUP {
                     return false;
@@ -503,6 +571,15 @@ impl App {
                     }
                 } else if let Some(i) = hit {
                     self.prefill_here(i);
+                }
+            }
+            WM_LBUTTONDOWN | WM_MOUSEMOVE
+                if !self.drag
+                    && self.tabs[self.active].browser.is_some()
+                    && x < self.rect().right * self.tabs[self.active].ratio / 1000 - 3 =>
+            {
+                if msg.message == WM_LBUTTONDOWN && y < 68 {
+                    self.tabs[self.active].browser.as_ref().unwrap().click(x);
                 }
             }
             WM_LBUTTONDOWN => {
@@ -546,6 +623,8 @@ fn alert(s: &str) {
 fn run() -> anyhow::Result<()> {
     unsafe {
         SetProcessDPIAware();
+        use windows::Win32::System::Com::*;
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
         let inst = GetModuleHandleW(null());
         let cls = wide("AiCmdMain");
         RegisterClassW(&WNDCLASSW {
@@ -593,12 +672,14 @@ fn run() -> anyhow::Result<()> {
         }
         drop(app);
         DestroyWindow(h);
+        CoUninitialize();
     }
     Ok(())
 }
 fn main() {
-    if std::env::args().nth(1).as_deref() == Some("--mcp") {
-        let _ = mcp::run();
+    let mode = std::env::args().nth(1);
+    if matches!(mode.as_deref(), Some("--mcp" | "--mcp-browser")) {
+        let _ = mcp::run(mode.as_deref() == Some("--mcp-browser"));
     } else if let Err(e) = run() {
         alert(&e.to_string())
     }

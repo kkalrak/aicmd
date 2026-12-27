@@ -7,9 +7,7 @@ function Read-LeftState([string]$prefix){
     Wait-LauncherCondition {if(Test-Path -LiteralPath $file){Get-Content -LiteralPath $file -ErrorAction SilentlyContinue}} 'No response from left PowerShell'
 }
 function Get-RunningAgent([string]$pattern){
-    $hosts=@(Get-CimInstance Win32_Process -Filter "ParentProcessId=$($process.Id)" | Where-Object Name -Match '^(powershell|pwsh)\.exe$')
-    if($hosts.Count -ne 2){return}
-    Get-CimInstance Win32_Process -Filter ('ParentProcessId='+($hosts.ProcessId -join ' OR ParentProcessId=')) | Where-Object Name -Match $pattern | Select-Object -First 1
+    Find-LauncherAgent $process.Id $pattern
 }
 $file=Join-Path $env:TEMP ("aicmd-probe-"+[guid]::NewGuid()+".txt")
 $previous=$env:AICMD_PROBE

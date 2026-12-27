@@ -48,3 +48,21 @@ function Wait-LauncherCondition([scriptblock]$Probe,[string]$Reason){
     }while([DateTime]::UtcNow -lt $deadline)
     throw $Reason
 }
+
+# npm launchers can insert cmd.exe and node.exe between PowerShell and the CLI.
+function Find-LauncherAgent([int]$AppId,[string]$NamePattern,[string]$CommandPattern='.') {
+    $shells=Get-CimInstance Win32_Process -Filter "ParentProcessId=$AppId" |
+        Where-Object Name -Match '^(powershell|pwsh)\.exe$'
+    foreach ($shell in $shells) {
+        $parents=@($shell.ProcessId)
+        while ($parents.Count) {
+            $children=Get-CimInstance Win32_Process -Filter ('ParentProcessId='+($parents -join ' OR ParentProcessId='))
+            foreach ($child in $children) {
+                if ($child.Name -match $NamePattern -and $child.CommandLine -match $CommandPattern) {
+                    return ($child | Select-Object ProcessId,Name,CommandLine,@{Name='ShellId';Expression={$shell.ProcessId}})
+                }
+            }
+            $parents=@($children | Where-Object Name -Match '^(cmd|node)\.exe$' | Select-Object -ExpandProperty ProcessId)
+        }
+    }
+}

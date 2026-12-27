@@ -16,10 +16,7 @@ try {
             Start-Sleep -Seconds 2
             [LauncherProbe]::TypeLine($right,'')
             $piProcess = Wait-LauncherCondition {
-                $hosts = Get-CimInstance Win32_Process -Filter "ParentProcessId=$($app.Id)" | Where-Object Name -Match '^(powershell|pwsh)\.exe$'
-                foreach ($ps in $hosts) {
-                    Get-CimInstance Win32_Process -Filter "ParentProcessId=$($ps.ProcessId) AND Name='node.exe'" | Where-Object CommandLine -Match 'pi-coding-agent'
-                }
+                Find-LauncherAgent $app.Id '^node\.exe$' 'pi-coding-agent'
             } 'Pi did not start'
             $node = Get-Process -Id $piProcess.ProcessId
             $null = Wait-LauncherCondition {
@@ -46,7 +43,7 @@ try {
             $result = Wait-LauncherCondition {
                 Get-Content -LiteralPath $env:AICMD_PROBE -ErrorAction SilentlyContinue
             } "$mode PowerShell did not respond"
-            if ($result -ne $piProcess.ParentProcessId) { throw "$mode PowerShell did not respond" }
+            if ($result -ne $piProcess.ShellId) { throw "$mode PowerShell did not respond" }
             "$mode returned to PowerShell PID $result"
             Remove-Item -LiteralPath $env:AICMD_PROBE
         } finally {

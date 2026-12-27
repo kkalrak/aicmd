@@ -50,8 +50,7 @@ try {
     "Left scroll: $beforeWheel -> $afterWheel"
     [LauncherProbe]::TypeLine($panes[1],'')
     $agent=Wait-LauncherCondition {
-        $hosts=Get-CimInstance Win32_Process -Filter "ParentProcessId=$($process.Id)" | Where-Object Name -Match '^(powershell|pwsh)\.exe$'
-        Get-CimInstance Win32_Process -Filter ('ParentProcessId='+($hosts.ProcessId -join ' OR ParentProcessId=')) | Where-Object Name -Match '^codex.*\.exe$' | Select-Object -First 1
+        Find-LauncherAgent $process.Id '^codex.*\.exe$'
     } 'Codex failed to start'
     Start-Sleep -Seconds 3
     if($agent.CommandLine -notmatch '--no-alt-screen'){throw 'Codex inline mode missing'}

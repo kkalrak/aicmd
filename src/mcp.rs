@@ -54,9 +54,9 @@ fn serve(token: &str, file: &mut File, tx: &mpsc::Sender<(Value, Reply)>) -> io:
     tx.send((req, reply))
         .map_err(|_| io::Error::other("closed"))?;
     wake();
-    let result = rx.recv_timeout(limit).unwrap_or_else(|_| {
-        error("Shell closed or unavailable. Check shell_read before retrying.")
-    });
+    let result = rx
+        .recv_timeout(limit)
+        .unwrap_or_else(|_| error("Tab closed or request timed out. Check state before retrying."));
     writeln!(file, "{result}")?;
     if unsafe { FlushFileBuffers(file.as_raw_handle()) } == 0 {
         return Err(io::Error::last_os_error());
@@ -123,15 +123,16 @@ pub fn call(name: &str, token: &str, req: &Value) -> io::Result<Value> {
     BufReader::new(f).read_line(&mut s)?;
     Ok(serde_json::from_str(&s)?)
 }
-fn reply(req: Value) -> Option<Value> {
+fn reply(req: Value, browser: bool) -> Option<Value> {
     let id = req.get("id")?;
     let empty = json!({"type":"object","properties":{},"additionalProperties":false});
     let duration = json!({"type":"integer","minimum":1,"maximum":300000,"default":45000,"description":"Maximum wait in milliseconds. Timeout leaves the command running."});
     let result = match req["method"].as_str()? {
         "initialize" => {
-            json!({"protocolVersion":req["params"]["protocolVersion"],"instructions":GUIDE,"capabilities":{"tools":{}},"serverInfo":{"name":"aicmd","version":env!("CARGO_PKG_VERSION")}})
+            json!({"protocolVersion":req["params"]["protocolVersion"],"instructions":if browser{crate::agent::BROWSER_GUIDE}else{GUIDE},"capabilities":{"tools":{}},"serverInfo":{"name":"aicmd","version":env!("CARGO_PKG_VERSION")}})
         }
         "ping" => json!({}),
+        "tools/list" if browser => crate::browser_mcp::tools(),
         "tools/list" => json!({"tools":[
         {"name":"shell_run","description":"Run one complete PowerShell line and wait for completion. Returns output, exit, screen, command_id and revision. For interactive programs use a short timeout_ms. If running, continue with shell_wait.","inputSchema":{"type":"object","properties":{"command":{"type":"string","minLength":1,"maxLength":4096},"timeout_ms":duration},"required":["command"],"additionalProperties":false}},
         {"name":"shell_wait","description":"Wait without polling or re-running. Default until=completion returns immediately if idle. For until=change pass the previous revision to catch changes between calls. Returns event completed, changed or timeout with the latest screen.","inputSchema":{"type":"object","properties":{"until":{"type":"string","enum":["completion","change"]},"revision":{"type":"string"},"command_id":{"type":"integer","minimum":0},"timeout_ms":duration},"additionalProperties":false}},
@@ -153,6 +154,14 @@ fn reply(req: Value) -> Option<Value> {
                     )
                 })
                 .unwrap_or_else(|e| error(&e.to_string()));
+            if browser
+                && req["params"]["name"] == "browser_screenshot"
+                && let Some(image) = data["data"].as_str()
+            {
+                return Some(
+                    json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"image","mimeType":"image/jpeg","data":image}]}}),
+                );
+            }
             let failed =
                 data["event"] == "completed" && data["exit"].as_i64().is_some_and(|n| n != 0);
             json!({"isError":data.get("error").is_some()||failed,"content":[{"type":"text","text":data.to_string()}]})
@@ -165,10 +174,10 @@ fn reply(req: Value) -> Option<Value> {
     };
     Some(json!({"jsonrpc":"2.0","id":id,"result":result}))
 }
-pub fn run() -> io::Result<()> {
+pub fn run(browser: bool) -> io::Result<()> {
     for line in io::stdin().lock().lines() {
         if let Ok(req) = serde_json::from_str(&line?)
-            && let Some(r) = reply(req)
+            && let Some(r) = reply(req, browser)
         {
             writeln!(io::stdout().lock(), "{r}")?;
         }

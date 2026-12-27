@@ -30,11 +30,13 @@ Windows용 분할 터미널입니다. 기본으로 양쪽에 빈 PowerShell 프�
 | 조작 | 기능 |
 | --- | --- |
 | 오른쪽 상단 Codex / Claude / OPCode / Pi | 현재 탭 오른쪽에 명령만 입력합니다. OPCode는 OpenCode용이며 설치되지 않은 CLI는 회색으로 표시됩니다. |
-| 상단 ＋ 클릭 또는 Ctrl+Shift+T | 빈 PowerShell 탭을 바로 엽니다. |
-| 상단 ＋ 오른쪽 클릭 | 새 탭에서 사용할 PowerShell 또는 에이전트를 선택합니다. |
+| 상단 ＋ 클릭 또는 오른쪽 클릭 | Shell / Browser 중 하나를 선택합니다. |
+| Ctrl+Shift+T | Shell 탭을 엽니다. |
+| Ctrl+Shift+B | Browser 탭을 엽니다. |
+| Ctrl+L | 웹페이지에서 주소창으로 이동합니다. |
 | Ctrl+Tab / Ctrl+Shift+Tab | 다음 탭 / 이전 탭 |
 | 탭의 × 또는 Ctrl+Shift+W | 탭과 자식 프로세스 종료 |
-| 가운데 경계선 드래그 | 좌우 폭 조정 |
+| 가운데 경계선 드래그 | 기본 좌우 비율은 Shell 50:50, Browser 70:30입니다. 조절한 비율은 탭마다 유지됩니다. |
 | 마우스 휠 | 포인터가 있는 패널의 출력 기록을 스크롤합니다. 전체 화면 프로그램이 마우스 입력을 지원하면 휠 이벤트를 전달합니다. |
 | 마우스로 선택 후 Ctrl+C 또는 Ctrl+Shift+C | 선택한 내용을 복사하고 실행 중인 프로그램은 유지 |
 | Ctrl+V 또는 Ctrl+Shift+V | 붙여넣기 |
@@ -42,7 +44,31 @@ Windows용 분할 터미널입니다. 기본으로 양쪽에 빈 PowerShell 프�
 
 버튼은 빈 줄이나 수정하지 않은 기본 명령만 교체합니다. 직접 편집한 줄은 먼저 지우세요. 실행 중인 에이전트는 그대로 유지됩니다. 다른 명령을 입력하려면 PowerShell 프롬프트로 돌아오거나 ＋로 새 탭을 여세요.
 
-## 에이전트 연동
+## Browser 탭
+
+왼쪽에는 WebView2, 오른쪽에는 에이전트 실행용 PowerShell이 열립니다. 주소창에 `localhost:3000`, 웹 주소 또는 검색어를 입력하고 Enter를 누르세요. 일반 검색어는 Google로 전송됩니다. 주소창 왼쪽 버튼으로 이전 페이지, 다음 페이지, 새로고침을 사용할 수 있습니다.
+
+Browser 탭을 처음 열 때 Microsoft Edge WebView2 Runtime이 필요합니다. 탭 간에 로그인과 쿠키를 공유하며 프로필은 `%LOCALAPPDATA%\AiCmd\WebView2`에 저장됩니다. 다른 탭으로 전환하면 브라우저 절전을 요청하므로 백그라운드 작업이 일시 정지될 수 있습니다.
+
+### Browser 탭 에이전트 연동
+
+오른쪽에서 Codex, Claude, OpenCode 또는 Pi를 선택하고 Enter로 실행하면 AiCmd가 이 탭 전용 MCP 서버(`--mcp-browser`)와 사용 지침을 제공합니다. 예를 들어 “왼쪽 페이지를 aicmd의 browser_read로 읽고 제목과 링크를 정리해 줘”라고 요청할 수 있습니다.
+
+| 도구 | 기능 |
+|---|---|
+| `browser_navigate`, `browser_search` | HTTP(S) 주소 이동, Google 검색 |
+| `browser_read`, `browser_wait` | 페이지 제목, 주소, 본문과 CSS 선택자 확인, 지정한 조건 대기 |
+| `browser_click`, `browser_fill`, `browser_key` | 요소 클릭, 입력값 교체, Enter 등 키 전송 |
+| `browser_scroll`, `browser_history` | 세로 스크롤, 뒤로 가기, 앞으로 가기, 새로고침 |
+| `browser_screenshot`, `browser_evaluate` | 웹뷰 화면 캡처, 페이지에서 JavaScript 식 평가 |
+
+각 탭의 MCP 요청은 전용 파이프에서 해당 WebView2로 전달됩니다. 디버깅 포트를 열지 않으며 탭이 바뀌어도 제어 대상이 유지됩니다. 비활성 탭은 요청이 들어오면 절전에서 복귀합니다. CSS 선택자는 기본 문서에 적용됩니다.
+
+에이전트의 기존 자동 승인 옵션이 유지됩니다. 웹페이지에 로그인하면 에이전트가 그 세션에서 내용을 읽고 동작을 실행할 수 있습니다. 탭끼리 쿠키와 사이트 저장소를 공유하므로 서로 다른 계정을 격리하는 용도로는 사용할 수 없습니다. 브라우저 MCP 연결은 에이전트가 별도로 사용하는 로컬 도구를 제한하지 않습니다.
+
+빌드 후 `pwsh -File .\Test-Browser.ps1`로 두 탭의 MCP 연결과 제어 대상 분리를 확인합니다. Node.js와 WebView2 Runtime이 필요합니다.
+
+## Shell 탭 에이전트 연동
 
 Enter로 에이전트를 실행하면 CLI가 같은 실행 파일을 `--mcp` 모드로 시작합니다. 별도 서버 설치나 전역 MCP 설정 변경은 필요 없습니다. 에이전트에게 “aicmd의 shell_run으로 Get-Location을 실행해 줘”라고 요청해 연결을 확인할 수 있습니다.
 
@@ -81,5 +107,7 @@ Windows x64, Rust MSVC 도구 체인과 Visual Studio C++ 빌드 도구가 필�
 ```powershell
 .\Build.ps1 -Test
 ```
+
+WebView2 통합 테스트는 `cargo test --release --locked webview_tabs -- --ignored`로 별도 실행합니다. 로컬 HTTP 페이지를 열어 탭 전환과 닫기를 확인합니다.
 
 테스트는 실제 ConPTY와 PowerShell, 숨겨진 Win32 창을 사용합니다. 실행 파일만 빌드할 때는 `-Test`를 생략합니다.
