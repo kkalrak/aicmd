@@ -317,10 +317,10 @@ impl Browser {
             }
         }
     }
-    pub fn poll(&mut self, focus: &mut usize) -> bool {
+    pub fn poll(&mut self, focus: &mut Focus) -> bool {
         let mut changed = false;
         if unsafe { GetFocus() } == self.edit {
-            *focus = 1;
+            *focus = Focus::Workspace;
         }
         while let Ok(event) = self.rx.try_recv() {
             changed = true;
@@ -336,7 +336,7 @@ impl Browser {
                     continue;
                 }
                 Event::Focus => {
-                    *focus = 1;
+                    *focus = Focus::Workspace;
                     continue;
                 }
                 Event::Location => {
@@ -642,7 +642,7 @@ mod tests {
                 }
             }
             app.tick();
-            let b = app.tabs[app.active].browser.as_ref().unwrap();
+            let b = app.tabs[app.active].browser().unwrap();
             assert!(b.error.is_none(), "{:?}", b.error);
             if check(b) {
                 break;
@@ -684,11 +684,11 @@ mod tests {
                 drag: false,
                 timer: None,
             };
-            app.add(POWERSHELL).unwrap();
+            app.open(TabKind::Shell, POWERSHELL).unwrap();
             assert_eq!(app.tabs[0].ratio, 500);
             assert!(app.shortcut(VK_B, true));
             assert_eq!(app.tabs[1].ratio, 700);
-            assert_eq!(app.tabs[1].panes.len(), 1);
+            assert!(app.tabs[1].browser().is_some());
 
             pump(&mut app, |b| b.title == "Browser");
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -707,7 +707,7 @@ mod tests {
                     break;
                 }
             });
-            let edit = app.tabs[1].browser.as_ref().unwrap().edit;
+            let edit = app.tabs[1].browser().unwrap().edit;
             SetWindowTextW(edit, wide(&addr).as_ptr());
             assert!(app.handle(&MSG {
                 hwnd: edit,
@@ -725,7 +725,7 @@ mod tests {
                 let mut address = RECT::default();
                 let mut right = RECT::default();
                 assert_ne!(GetWindowRect(edit, &mut address), 0);
-                assert_ne!(GetWindowRect(app.tabs[1].panes[0].hwnd, &mut right), 0);
+                assert_ne!(GetWindowRect(app.tabs[1].agent.hwnd, &mut right), 0);
                 assert!(address.right < right.left && address.right - address.left >= 40);
             }
             for _ in 0..10 {
@@ -737,12 +737,12 @@ mod tests {
                 assert_eq!(app.tabs[1].ratio, 150);
             }
             app.select(0);
-            assert!(!app.tabs[1].browser.as_ref().unwrap().visible);
+            assert!(!app.tabs[1].browser().unwrap().visible);
             assert!(app.shortcut(VK_B, true));
             assert_eq!(app.tabs[2].ratio, 700);
             pump(&mut app, |b| b.title == "Browser");
             assert!(app.shortcut(VK_W, true));
-            assert_eq!(app.tabs[1].browser.as_ref().unwrap().title, "AiCmd test");
+            assert_eq!(app.tabs[1].browser().unwrap().title, "AiCmd test");
             app.close(1);
             assert_eq!(app.active, 0);
             drop(app);

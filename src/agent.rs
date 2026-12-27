@@ -1,3 +1,4 @@
+use crate::TabKind;
 use anyhow::Result;
 use portable_pty::CommandBuilder;
 use serde_json::json;
@@ -34,29 +35,25 @@ impl Session {
             pipe: format!(r"\\.\pipe\{id}"),
         })
     }
-    pub fn browser_command(&self) -> Result<CommandBuilder> {
-        self.build_command(true, true)
-    }
-    pub fn command(&self, launcher: bool) -> Result<CommandBuilder> {
-        self.build_command(launcher, false)
-    }
-    fn build_command(&self, launcher: bool, browser: bool) -> Result<CommandBuilder> {
+    fn powershell(&self) -> Result<CommandBuilder> {
         let mut cmd = CommandBuilder::new(find("pwsh").unwrap_or_else(|| "powershell.exe".into()));
         cmd.cwd(env::current_dir()?);
         cmd.env("TERM", "xterm-256color");
         cmd.args(["-NoLogo", "-NoProfile"]);
 
         cmd.arg("-NoExit");
-        if !launcher {
-            cmd.env("AICMD_REQUEST", self.dir.join("request.json"));
-            cmd.args(["-Command", include_str!("prompt.ps1")]);
-            return Ok(cmd);
-        }
-        let (mode, guide) = if browser {
-            ("--mcp-browser", BROWSER_GUIDE)
-        } else {
-            ("--mcp", GUIDE)
-        };
+        Ok(cmd)
+    }
+    pub fn shell(&self) -> Result<CommandBuilder> {
+        let mut cmd = self.powershell()?;
+        cmd.env("AICMD_REQUEST", self.dir.join("request.json"));
+        cmd.args(["-Command", include_str!("prompt.ps1")]);
+        Ok(cmd)
+    }
+    pub fn launcher(&self, kind: TabKind) -> Result<CommandBuilder> {
+        let mut cmd = self.powershell()?;
+        let mode = kind.mcp_flag();
+        let guide = kind.guide();
         let exe = env::current_exe()?;
         let path = exe.to_string_lossy().replace('\\', "/");
         cmd.env("AICMD_TOKEN", &self.token);
@@ -102,7 +99,7 @@ impl Drop for Session {
 #[test]
 fn opencode_expansion_preserves_windows_pipe() {
     let s = Session::new().unwrap();
-    let _cmd = s.command(true).unwrap();
+    let _cmd = s.launcher(TabKind::Shell).unwrap();
     let config = fs::read_to_string(s.dir.join("opencode.json")).unwrap();
     assert!(!config.contains(&s.token));
     let expanded = config

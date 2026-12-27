@@ -1,4 +1,4 @@
-use crate::{agent::GUIDE, wake, wide};
+use crate::{TabKind, wake, wide};
 use serde_json::{Value, json};
 use std::{
     fs::{File, OpenOptions},
@@ -123,16 +123,16 @@ pub fn call(name: &str, token: &str, req: &Value) -> io::Result<Value> {
     BufReader::new(f).read_line(&mut s)?;
     Ok(serde_json::from_str(&s)?)
 }
-fn reply(req: Value, browser: bool) -> Option<Value> {
+fn reply(req: Value, kind: TabKind) -> Option<Value> {
     let id = req.get("id")?;
     let empty = json!({"type":"object","properties":{},"additionalProperties":false});
     let duration = json!({"type":"integer","minimum":1,"maximum":300000,"default":45000,"description":"Maximum wait in milliseconds. Timeout leaves the command running."});
     let result = match req["method"].as_str()? {
         "initialize" => {
-            json!({"protocolVersion":req["params"]["protocolVersion"],"instructions":if browser{crate::agent::BROWSER_GUIDE}else{GUIDE},"capabilities":{"tools":{}},"serverInfo":{"name":"aicmd","version":env!("CARGO_PKG_VERSION")}})
+            json!({"protocolVersion":req["params"]["protocolVersion"],"instructions":kind.guide(),"capabilities":{"tools":{}},"serverInfo":{"name":"aicmd","version":env!("CARGO_PKG_VERSION")}})
         }
         "ping" => json!({}),
-        "tools/list" if browser => crate::browser_mcp::tools(),
+        "tools/list" if kind == TabKind::Browser => crate::browser_mcp::tools(),
         "tools/list" => json!({"tools":[
         {"name":"shell_run","description":"Run one complete PowerShell line and wait for completion. Returns output, exit, screen, command_id and revision. For interactive programs use a short timeout_ms. If running, continue with shell_wait.","inputSchema":{"type":"object","properties":{"command":{"type":"string","minLength":1,"maxLength":4096},"timeout_ms":duration},"required":["command"],"additionalProperties":false}},
         {"name":"shell_wait","description":"Wait without polling or re-running. Default until=completion returns immediately if idle. For until=change pass the previous revision to catch changes between calls. Returns event completed, changed or timeout with the latest screen.","inputSchema":{"type":"object","properties":{"until":{"type":"string","enum":["completion","change"]},"revision":{"type":"string"},"command_id":{"type":"integer","minimum":0},"timeout_ms":duration},"additionalProperties":false}},
@@ -154,7 +154,7 @@ fn reply(req: Value, browser: bool) -> Option<Value> {
                     )
                 })
                 .unwrap_or_else(|e| error(&e.to_string()));
-            if browser
+            if kind == TabKind::Browser
                 && req["params"]["name"] == "browser_screenshot"
                 && let Some(image) = data["data"].as_str()
             {
@@ -174,13 +174,30 @@ fn reply(req: Value, browser: bool) -> Option<Value> {
     };
     Some(json!({"jsonrpc":"2.0","id":id,"result":result}))
 }
-pub fn run(browser: bool) -> io::Result<()> {
+pub fn run(kind: TabKind) -> io::Result<()> {
     for line in io::stdin().lock().lines() {
         if let Ok(req) = serde_json::from_str(&line?)
-            && let Some(r) = reply(req, browser)
+            && let Some(r) = reply(req, kind)
         {
             writeln!(io::stdout().lock(), "{r}")?;
         }
     }
     Ok(())
+}
+
+#[test]
+fn tab_modes_advertise_only_their_own_tools() {
+    for (kind, prefix) in [(TabKind::Shell, "shell_"), (TabKind::Browser, "browser_")] {
+        let call =
+            |method: &str| reply(json!({"id":1,"method":method}), kind).unwrap()["result"].clone();
+        assert_eq!(call("initialize")["instructions"], kind.guide());
+        let list = call("tools/list");
+        let tools = list["tools"].as_array().unwrap();
+        assert!(!tools.is_empty());
+        assert!(
+            tools
+                .iter()
+                .all(|tool| tool["name"].as_str().unwrap().starts_with(prefix))
+        );
+    }
 }

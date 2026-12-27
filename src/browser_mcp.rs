@@ -22,7 +22,7 @@ pub fn tools() -> Value {
     tool("browser_read","Read URL, title, visible text and interactive elements with CSS selectors. Optional selector scopes the result.",json!({"selector":selector}),&[]),
     tool("browser_click","Click the first matching element.",json!({"selector":selector}),&["selector"]),
     tool("browser_fill","Replace text in an input, textarea or editable element without submitting.",json!({"selector":selector,"text":string}),&["selector","text"]),
-    tool("browser_key","Press a key on the focused element.",json!({"key":{"type":"string","enum":KEYS}}),&["key"]),
+    tool("browser_key","Press a key on the focused element.",json!({"key":{"type":"string","enum":KEYS.map(|(key,_)| key)}}),&["key"]),
     tool("browser_scroll","Scroll the page vertically in pixels. Negative moves up.",json!({"pixels":{"type":"integer","minimum":-100000,"maximum":100000}}),&["pixels"]),
     tool("browser_history","Go back, forward or reload.",json!({"action":{"type":"string","enum":["back","forward","reload"]}}),&["action"]),
     tool("browser_wait","Wait until the document is ready and optional visible selector and text are present. Specify a destination condition after navigation.",json!({"selector":selector,"text":string,"timeout_ms":{"type":"integer","minimum":1,"maximum":300000,"default":45000}}),&[]),
@@ -30,17 +30,17 @@ pub fn tools() -> Value {
     tool("browser_evaluate","Evaluate a JavaScript expression in this page. Return a JSON-serializable value.",json!({"expression":string}),&["expression"])
     ]})
 }
-const KEYS: [&str; 10] = [
-    "Enter",
-    "Tab",
-    "Escape",
-    "Backspace",
-    "ArrowUp",
-    "ArrowDown",
-    "ArrowLeft",
-    "ArrowRight",
-    "Home",
-    "End",
+const KEYS: [(&str, u8); 10] = [
+    ("Enter", 13),
+    ("Tab", 9),
+    ("Escape", 27),
+    ("Backspace", 8),
+    ("ArrowUp", 38),
+    ("ArrowDown", 40),
+    ("ArrowLeft", 37),
+    ("ArrowRight", 39),
+    ("Home", 36),
+    ("End", 35),
 ];
 
 fn cdp(
@@ -135,28 +135,7 @@ pub fn dispatch(view: &ICoreWebView2, req: Value, reply: Reply) -> Result<()> {
         }
         "browser_key" => {
             let key = text("key")?;
-            let index = KEYS
-                .iter()
-                .position(|k| *k == key)
-                .ok_or_else(|| anyhow::anyhow!("Unsupported key"))?;
-            let code = [13, 9, 27, 8, 38, 40, 37, 39, 36, 35][index];
-            let mut params =
-                json!({"type":"keyDown","key":key,"code":key,"windowsVirtualKeyCode":code});
-            if key == "Enter" {
-                params["text"] = json!("\r");
-            }
-            let up = json!({"type":"keyUp","key":key,"code":key,"windowsVirtualKeyCode":code});
-            let v = view.clone();
-            return cdp(view, "Input.dispatchKeyEvent", params, move |result| {
-                if let Err(e) = result {
-                    send(&reply, Err(e));
-                    return;
-                }
-                let tx = reply.clone();
-                if let Err(e) = cdp(&v, "Input.dispatchKeyEvent", up, move |r| send(&tx, r)) {
-                    send(&reply, Err(e));
-                }
-            });
+            return press_key(view, key, reply);
         }
         "browser_evaluate" => text("expression")?.to_owned(),
         "browser_wait" | "browser_click" | "browser_fill" | "browser_scroll" | "browser_read" => {
@@ -203,5 +182,28 @@ pub fn dispatch(view: &ICoreWebView2, req: Value, reply: Reply) -> Result<()> {
                 }
             }),
         )
+    })
+}
+
+fn press_key(view: &ICoreWebView2, key: &str, reply: Reply) -> Result<()> {
+    let (_, code) = KEYS
+        .iter()
+        .find(|(name, _)| *name == key)
+        .ok_or_else(|| anyhow::anyhow!("Unsupported key"))?;
+    let mut params = json!({"type":"keyDown","key":key,"code":key,"windowsVirtualKeyCode":code});
+    if key == "Enter" {
+        params["text"] = json!("\r");
+    }
+    let up = json!({"type":"keyUp","key":key,"code":key,"windowsVirtualKeyCode":code});
+    let v = view.clone();
+    cdp(view, "Input.dispatchKeyEvent", params, move |result| {
+        if let Err(e) = result {
+            send(&reply, Err(e));
+            return;
+        }
+        let tx = reply.clone();
+        if let Err(e) = cdp(&v, "Input.dispatchKeyEvent", up, move |r| send(&tx, r)) {
+            send(&reply, Err(e));
+        }
     })
 }

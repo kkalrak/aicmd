@@ -835,7 +835,7 @@ mod tests {
     }
     pub(super) fn start(s: &Session) -> Console {
         let size = Size(88, 25);
-        let mut c = Console::new(Shell::start(s.command(false).unwrap(), size).unwrap(), size);
+        let mut c = Console::new(Shell::start(s.shell().unwrap(), size).unwrap(), size);
         pump(&mut c, |c| c.ready);
         c
     }
@@ -911,7 +911,7 @@ mod tests {
         let session = Session::new().unwrap();
         let size = Size(160, 24);
         let mut c = Console::new(
-            Shell::start(session.command(true).unwrap(), size).unwrap(),
+            Shell::start(session.launcher(crate::TabKind::Shell).unwrap(), size).unwrap(),
             size,
         );
         pump(&mut c, |c| c.ready);
@@ -987,6 +987,13 @@ mod tab_tests {
     }
     #[test]
     fn two_tabs_keep_independent_shells() {
+        fn shell(t: &crate::Tab) -> &Panel {
+            let crate::Workspace::Shell(panel) = &t.workspace else {
+                panic!("expected Shell")
+            };
+            panel
+        }
+
         let inst = unsafe { GetModuleHandleW(null()) };
         let h = unsafe {
             CreateWindowExW(
@@ -1013,30 +1020,34 @@ mod tab_tests {
             drag: false,
             timer: None,
         };
-        app.add(crate::startup_kind(None)).unwrap();
+        app.open(crate::TabKind::Shell, crate::startup_kind(None))
+            .unwrap();
         app.tabs[0].ratio = 400;
         assert!(app.shortcut(VK_T, true));
         assert_eq!(app.tabs.len(), 2);
         assert_eq!(app.active, 1);
         for tab in &app.tabs {
-            assert_eq!(tab.kind, crate::POWERSHELL);
-            assert!(tab.panes[0].queued.is_none());
+            assert_eq!(tab.selection, crate::POWERSHELL);
+            assert!(tab.agent.queued.is_none());
         }
         until(&mut app, |a| {
             a.tabs
                 .iter()
-                .all(|t| t.panes[1].console.as_ref().is_some_and(|c| c.ready))
+                .all(|t| shell(t).console.as_ref().is_some_and(|c| c.ready))
         });
         let mut replies = Vec::new();
         for (i, t) in app.tabs.iter_mut().enumerate() {
             let (tx, rx) = mpsc::channel();
-            t.panes[1].request(json!({"name":"shell_run","arguments":{"command":format!("$localValue = {}; $localValue",i+100)}}),tx,&t.session.dir);
+            let crate::Workspace::Shell(left) = &mut t.workspace else {
+                panic!()
+            };
+            left.request(json!({"name":"shell_run","arguments":{"command":format!("$localValue = {}; $localValue",i+100)}}),tx,&t.session.dir);
             replies.push(rx);
         }
         until(&mut app, |a| {
             a.tabs
                 .iter()
-                .all(|t| t.panes[1].console.as_ref().unwrap().pending.is_none())
+                .all(|t| shell(t).console.as_ref().unwrap().pending.is_none())
         });
         for (i, rx) in replies.into_iter().enumerate() {
             let value = rx.recv_timeout(Duration::from_secs(1)).unwrap();
@@ -1054,9 +1065,8 @@ mod tab_tests {
             app.select(i % 2);
             app.tick();
             durations.push(start.elapsed());
-            let [agent, shell] = app.tabs[app.active].panes.as_slice() else {
-                panic!()
-            };
+            let tab = &app.tabs[app.active];
+            let (agent, shell) = (&tab.agent, shell(tab));
             let mut left = RECT::default();
             let mut right = RECT::default();
             unsafe {
@@ -1065,20 +1075,18 @@ mod tab_tests {
             }
             assert!(left.right < right.left);
             assert!(right.top > left.top);
-            assert!(
-                app.tabs[app.active]
-                    .panes
-                    .iter()
-                    .all(|p| p.renderer.is_some())
-            );
+            assert!(agent.renderer.is_some() && shell.renderer.is_some());
         }
         durations.sort();
         eprintln!("Hidden tab switch p95 {:?}", durations[94]);
         app.close(1);
         assert_eq!(app.tabs[0].ratio, 400);
         let t = &mut app.tabs[0];
+        let crate::Workspace::Shell(left) = &mut t.workspace else {
+            panic!()
+        };
         let r = super::tests::run(
-            t.panes[1].console.as_mut().unwrap(),
+            left.console.as_mut().unwrap(),
             &t.session,
             "$localValue + 23",
         );

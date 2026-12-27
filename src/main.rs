@@ -7,13 +7,13 @@ mod mcp;
 mod panel;
 mod render;
 mod shell;
-use agent::{NAMES, Session};
-use browser::Browser;
-use panel::Panel;
+mod tab;
+use agent::NAMES;
 use std::{
     ptr::{null, null_mut},
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
+use tab::{Focus, Tab, TabKind, Workspace};
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::Gdi::*,
@@ -74,15 +74,6 @@ unsafe extern "system" fn window(h: HWND, m: u32, w: usize, l: isize) -> isize {
             _ => DefWindowProcW(h, m, w, l),
         }
     }
-}
-struct Tab {
-    panes: Vec<Panel>,
-    browser: Option<Browser>,
-    bridge: mcp::Bridge,
-    session: Session,
-    ratio: i32,
-    focus: usize,
-    kind: usize,
 }
 const LAUNCH_LABELS: [&str; 4] = ["Codex", "Claude", "OPCode", "Pi"];
 const POWERSHELL: usize = LAUNCH_LABELS.len();
@@ -181,7 +172,7 @@ impl App {
             SetBkMode(dc, TRANSPARENT as _);
             let old = SelectObject(dc, GetStockObject(DEFAULT_GUI_FONT));
             fill(dc, RECT { bottom: 34, ..r }, 0x17110e);
-            let split = r.right * self.tabs[self.active].ratio / 1000;
+            let split = self.tabs[self.active].split(r.right);
             let bar = Launcher::new(split + 3, r.right);
             fill(
                 dc,
@@ -194,7 +185,7 @@ impl App {
                 0x1e1510,
             );
             for (i, mut button) in bar.buttons.into_iter().enumerate() {
-                let active = self.tabs[self.active].kind == i;
+                let active = self.tabs[self.active].selection == i;
                 fill(dc, button, if active { 0x433c1c } else { 0x362b21 });
                 SetTextColor(
                     dc,
@@ -224,7 +215,7 @@ impl App {
                 },
                 if self.drag { 0xc1e76e } else { 0x362b21 },
             );
-            if let Some(b) = &self.tabs[self.active].browser {
+            if let Some(b) = self.tabs[self.active].browser() {
                 b.draw(dc, split - 3);
             }
             let mut x = 0;
@@ -245,16 +236,16 @@ impl App {
                 if selected {
                     fill(dc, RECT { bottom: 2, ..rect }, 0xc1e76e);
                 }
-                let title = if let Some(b) = &t.browser {
+                let title = if let Some(b) = t.browser() {
                     b.tab_title(dc, x)
                 } else {
-                    format!(">_  {} · {}", NAMES[t.kind], folder)
+                    format!(">_  {} · {}", NAMES[t.selection], folder)
                 };
                 label(
                     dc,
                     &title,
                     RECT {
-                        left: x + if t.browser.is_some() { 30 } else { 11 },
+                        left: x + if t.browser().is_some() { 30 } else { 11 },
                         right: x + w - 23,
                         ..rect
                     },
@@ -291,90 +282,30 @@ impl App {
         if r.right < 10 || r.bottom < 36 {
             return;
         }
-        let t = &mut self.tabs[self.active];
-        let split = r.right * t.ratio / 1000;
-        let top = Launcher::new(split + 3, r.right).bottom;
-        if let Some(b) = &mut t.browser {
-            b.layout(split - 3, r.bottom);
-        } else {
-            t.panes[1].layout(0, 34, split - 3, r.bottom - 34);
-        }
-        t.panes[0].layout(split + 3, top, r.right - split - 3, r.bottom - top);
+        self.tabs[self.active].layout(r);
         self.draw();
     }
     fn focus(&self) {
-        let t = &self.tabs[self.active];
-        unsafe {
-            if t.focus == 1
-                && let Some(b) = &t.browser
-            {
-                b.focus();
-            } else {
-                SetFocus(t.panes[t.focus].hwnd);
-            }
-        }
+        self.tabs[self.active].restore_focus();
     }
     fn select(&mut self, i: usize) {
         if let Ok([old, new]) = self.tabs.get_disjoint_mut([self.active, i]) {
-            if let Some(b) = &mut old.browser {
-                b.hide();
-            } else if new.browser.is_some() {
-                unsafe {
-                    ShowWindow(old.panes[1].hwnd, SW_HIDE);
-                }
-            }
-            for (before, after) in old.panes.iter_mut().zip(&mut new.panes) {
-                before.transfer_view(after);
-            }
+            old.transfer_views(new);
         }
         self.active = i;
         self.layout();
         self.focus();
     }
-    fn add(&mut self, kind: usize) -> anyhow::Result<()> {
-        self.open(kind, false)
-    }
-    fn open(&mut self, kind: usize, web: bool) -> anyhow::Result<()> {
-        let session = Session::new()?;
-        let bridge = mcp::Bridge::new(&session.pipe, session.token.clone())?;
-        let (mut panes, browser) = if web {
-            let env = self
-                .tabs
-                .iter()
-                .find_map(|t| t.browser.as_ref()?.environment());
-            let b = Browser::new(self.h, self.inst, env)?;
-            (
-                vec![Panel::new(self.h, self.inst, session.browser_command()?)?],
-                Some(b),
-            )
-        } else {
-            (
-                vec![
-                    Panel::new(self.h, self.inst, session.command(true)?)?,
-                    Panel::new(self.h, self.inst, session.command(false)?)?,
-                ],
-                None,
-            )
-        };
-        if kind != POWERSHELL {
-            panes[0].prefill(kind);
-        }
-        self.tabs.push(Tab {
-            panes,
-            browser,
-            bridge,
-            session,
-            ratio: if web { 700 } else { 500 },
-            focus: usize::from(web),
-            kind,
-        });
+    fn open(&mut self, kind: TabKind, selection: usize) -> anyhow::Result<()> {
+        let tab = Tab::new(self.h, self.inst, &self.tabs, kind, selection)?;
+        self.tabs.push(tab);
         self.select(self.tabs.len() - 1);
         Ok(())
     }
     fn prefill_here(&mut self, kind: usize) {
         let tab = &mut self.tabs[self.active];
-        tab.panes[0].prefill(kind);
-        tab.focus = 0;
+        tab.agent.prefill(kind);
+        tab.focus = Focus::Agent;
         self.focus();
     }
     fn close(&mut self, i: usize) {
@@ -394,8 +325,8 @@ impl App {
         self.layout();
         self.focus();
     }
-    fn new_tab(&mut self) {
-        if let Err(e) = self.add(POWERSHELL) {
+    fn new_tab(&mut self, kind: TabKind) {
+        if let Err(e) = self.open(kind, POWERSHELL) {
             alert(&e.to_string());
         }
     }
@@ -416,10 +347,10 @@ impl App {
                 null(),
             );
             DestroyMenu(menu);
-            if id > 0
-                && let Err(e) = self.open(POWERSHELL, id == 2)
-            {
-                alert(&e.to_string());
+            match id {
+                1 => self.new_tab(TabKind::Shell),
+                2 => self.new_tab(TabKind::Browser),
+                _ => {}
             }
         }
     }
@@ -427,34 +358,10 @@ impl App {
         let mut pending: Option<std::time::Instant> = None;
         let mut redraw = false;
         for (i, t) in self.tabs.iter_mut().enumerate() {
-            for (index, p) in t.panes.iter().enumerate() {
-                if unsafe { GetFocus() } == p.hwnd {
-                    t.focus = index;
-                }
-            }
-            if let Some(web) = &mut t.browser {
-                redraw |= web.poll(&mut t.focus);
-            }
-            for (req, reply) in t.bridge.requests.try_iter() {
-                if let Some(web) = &mut t.browser {
-                    web.request(req, reply);
-                } else {
-                    t.panes[1].request(req, reply, &t.session.dir);
-                }
-            }
-            if let Some(web) = &mut t.browser
-                && let Some(at) = web.idle_deadline()
-            {
+            let (changed, deadline) = t.poll(i == self.active);
+            redraw |= changed;
+            if let Some(at) = deadline {
                 pending = Some(pending.map_or(at, |prev| prev.min(at)));
-            }
-            for p in &mut t.panes {
-                if let Some(at) = p.poll(i == self.active) {
-                    pending = Some(pending.map_or(at, |prev| prev.min(at)));
-                }
-            }
-            if let Some(kind) = t.panes[0].take_selection() {
-                t.kind = kind;
-                redraw = true;
             }
         }
         if redraw {
@@ -482,12 +389,8 @@ impl App {
         let n = self.tabs.len();
         match key {
             VK_TAB => self.select((self.active + if shift { n - 1 } else { 1 }) % n),
-            VK_T if shift => self.new_tab(),
-            VK_B if shift => {
-                if let Err(e) = self.open(POWERSHELL, true) {
-                    alert(&e.to_string());
-                }
-            }
+            VK_T if shift => self.new_tab(TabKind::Shell),
+            VK_B if shift => self.new_tab(TabKind::Browser),
             VK_W if shift => self.close(self.active),
             _ => return false,
         }
@@ -498,7 +401,7 @@ impl App {
         let y = (msg.lParam >> 16) as i16 as i32;
         if msg.message == WM_MOUSEWHEEL {
             let delta = (msg.wParam >> 16) as i16 as i32;
-            for pane in &mut self.tabs[self.active].panes {
+            for pane in self.tabs[self.active].terminals() {
                 if pane.wheel_at(POINT { x, y }, delta) {
                     return true;
                 }
@@ -509,7 +412,7 @@ impl App {
             self.shortcut(msg.wParam as u16, msg.lParam != 0);
             return true;
         }
-        if let Some(b) = &mut self.tabs[self.active].browser
+        if let Workspace::Browser(b) = &mut self.tabs[self.active].workspace
             && b.handle(msg)
         {
             return true;
@@ -522,10 +425,7 @@ impl App {
             }
         }
         if msg.hwnd != self.h {
-            return self.tabs[self.active]
-                .panes
-                .iter_mut()
-                .any(|p| p.input(msg));
+            return self.tabs[self.active].terminals().any(|p| p.input(msg));
         }
         match msg.message {
             m if m == WM_APP + 1 => self.layout(),
@@ -557,10 +457,10 @@ impl App {
             WM_LBUTTONDOWN | WM_MOUSEMOVE
                 if !self.drag
                     && y >= 34
-                    && x >= self.rect().right * self.tabs[self.active].ratio / 1000 + 3 =>
+                    && x >= self.tabs[self.active].split(self.rect().right) + 3 =>
             {
                 let right = self.rect().right;
-                let bar = Launcher::new(right * self.tabs[self.active].ratio / 1000 + 3, right);
+                let bar = Launcher::new(self.tabs[self.active].split(right) + 3, right);
                 let hit = bar.hit(x, y).filter(|&i| installed(i));
                 if msg.message == WM_MOUSEMOVE {
                     unsafe {
@@ -575,11 +475,14 @@ impl App {
             }
             WM_LBUTTONDOWN | WM_MOUSEMOVE
                 if !self.drag
-                    && self.tabs[self.active].browser.is_some()
-                    && x < self.rect().right * self.tabs[self.active].ratio / 1000 - 3 =>
+                    && self.tabs[self.active].browser().is_some()
+                    && x < self.tabs[self.active].split(self.rect().right) - 3 =>
             {
-                if msg.message == WM_LBUTTONDOWN && y < 68 {
-                    self.tabs[self.active].browser.as_ref().unwrap().click(x);
+                if msg.message == WM_LBUTTONDOWN
+                    && y < 68
+                    && let Some(b) = self.tabs[self.active].browser()
+                {
+                    b.click(x);
                 }
             }
             WM_LBUTTONDOWN => {
@@ -659,7 +562,7 @@ fn run() -> anyhow::Result<()> {
             timer: None,
         };
         let kind = startup_kind(std::env::args().nth(1).as_deref());
-        app.add(kind)?;
+        app.open(TabKind::Shell, kind)?;
         ShowWindow(h, SW_SHOW);
         app.focus();
         let mut msg = MSG::default();
@@ -678,8 +581,11 @@ fn run() -> anyhow::Result<()> {
 }
 fn main() {
     let mode = std::env::args().nth(1);
-    if matches!(mode.as_deref(), Some("--mcp" | "--mcp-browser")) {
-        let _ = mcp::run(mode.as_deref() == Some("--mcp-browser"));
+    if let Some(kind) = [TabKind::Shell, TabKind::Browser]
+        .into_iter()
+        .find(|kind| mode.as_deref() == Some(kind.mcp_flag()))
+    {
+        let _ = mcp::run(kind);
     } else if let Err(e) = run() {
         alert(&e.to_string())
     }
