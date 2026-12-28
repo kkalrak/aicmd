@@ -5,9 +5,16 @@ $global:aiLines = @(
     'opencode --auto'
     'pi -a --extension $env:AICMD_PI'
 )
+# Report location changes even when a command starts a CLI before the next prompt.
+$invoke = $ExecutionContext.SessionState.InvokeCommand
+if ($invoke.PSObject.Properties['LocationChangedAction']) {
+    $invoke.LocationChangedAction = {
+        [Console]::Title = "AiLauncherCwd|$PWD"
+    }
+}
 function global:prompt {
     $global:aiSequence++
-    [Console]::Title = "AiLauncherReady|$global:aiSequence"
+    [Console]::Title = "AiLauncherReady|$global:aiSequence|$PWD"
     "PS $PWD> "
 }
 foreach ($n in 9..12) {

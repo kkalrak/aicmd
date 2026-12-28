@@ -168,6 +168,9 @@ impl Console {
         json!({"columns":grid.columns(),"rows":lines.len(),"lines":lines,"scroll_offset":offset,"mouse":tracking,"alternate":mode.contains(TermMode::ALT_SCREEN),"cursor":if y<=grid.screen_lines(){json!({"x":cursor.column.0+1,"y":y})}else{Value::Null}})
     }
     pub(super) fn write_input(&mut self, bytes: Vec<u8>) -> Result<Value> {
+        if !self.pending_input.is_empty() {
+            return Err("Terminal input queue busy");
+        }
         let submit = bytes.contains(&b'\r');
         self.shell
             .input

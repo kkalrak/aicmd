@@ -1,5 +1,6 @@
 use super::*;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::{Duration, Instant};
 use webview2_com::{Microsoft::Web::WebView2::Win32::*, *};
 use windows::core::{Interface, PCWSTR, PWSTR};
 use windows_sys::Win32::UI::Controls::{EM_SETCUEBANNER, EM_SETSEL};
@@ -25,7 +26,7 @@ pub struct Browser {
     rx: Receiver<Event>,
     bounds: windows::Win32::Foundation::RECT,
     visible: bool,
-    idle: Option<std::time::Instant>,
+    idle: Option<Instant>,
     title: String,
     url: String,
     pending: Option<String>,
@@ -107,20 +108,7 @@ impl Browser {
                 )
                 .map_err(|e| anyhow::anyhow!("WebView2 Runtime: {e}"))?;
             }
-            let edit = CreateWindowExW(
-                0,
-                wide("EDIT").as_ptr(),
-                null(),
-                WS_CHILD | ES_AUTOHSCROLL as u32,
-                0,
-                0,
-                1,
-                1,
-                parent,
-                null_mut(),
-                inst,
-                null(),
-            );
+            let edit = child_window(parent, inst, &wide("EDIT"), ES_AUTOHSCROLL as u32);
             anyhow::ensure!(!edit.is_null(), "Cannot create address bar");
             SendMessageW(
                 edit,
@@ -154,6 +142,18 @@ impl Browser {
             })
         }
     }
+    pub fn restore(&mut self, url: String) {
+        unsafe {
+            SetWindowTextW(self.edit, wide(&url).as_ptr());
+        }
+        self.url = url.clone();
+        self.pending = Some(url);
+    }
+    pub fn current_url(&self) -> Option<&str> {
+        self.pending
+            .as_deref()
+            .or_else(|| (!self.url.is_empty()).then_some(self.url.as_str()))
+    }
     pub fn environment(&self) -> Option<Environment> {
         self.env.clone()
     }
@@ -180,6 +180,16 @@ impl Browser {
         self.env = Some(env);
         Ok(())
     }
+    fn notify<A, B>(
+        &self,
+        event: fn() -> Event,
+    ) -> Box<dyn FnMut(A, B) -> windows::core::Result<()>> {
+        let tx = self.tx.clone();
+        Box::new(move |_, _| {
+            let _ = tx.send(event());
+            Ok(())
+        })
+    }
     fn setup(&mut self, c: Controller) -> windows::core::Result<()> {
         unsafe {
             self.controller = Some(c.clone());
@@ -187,12 +197,8 @@ impl Browser {
             c.SetIsVisible(self.visible)?;
             let v = c.CoreWebView2()?;
             let mut token = 0;
-            let tx = self.tx.clone();
             c.add_GotFocus(
-                &FocusChangedEventHandler::create(Box::new(move |_, _| {
-                    let _ = tx.send(Event::Focus);
-                    Ok(())
-                })),
+                &FocusChangedEventHandler::create(self.notify(|| Event::Focus)),
                 &mut token,
             )?;
             let tx = self.tx.clone();
@@ -226,28 +232,16 @@ impl Browser {
                 })),
                 &mut token,
             )?;
-            let tx = self.tx.clone();
             v.add_DocumentTitleChanged(
-                &DocumentTitleChangedEventHandler::create(Box::new(move |_, _| {
-                    let _ = tx.send(Event::Changed);
-                    Ok(())
-                })),
+                &DocumentTitleChangedEventHandler::create(self.notify(|| Event::Changed)),
                 &mut token,
             )?;
-            let tx = self.tx.clone();
             v.add_SourceChanged(
-                &SourceChangedEventHandler::create(Box::new(move |_, _| {
-                    let _ = tx.send(Event::Changed);
-                    Ok(())
-                })),
+                &SourceChangedEventHandler::create(self.notify(|| Event::Changed)),
                 &mut token,
             )?;
-            let tx = self.tx.clone();
             v.add_HistoryChanged(
-                &HistoryChangedEventHandler::create(Box::new(move |_, _| {
-                    let _ = tx.send(Event::Changed);
-                    Ok(())
-                })),
+                &HistoryChangedEventHandler::create(self.notify(|| Event::Changed)),
                 &mut token,
             )?;
             if let Ok(web) = v.cast::<ICoreWebView2_15>() {
@@ -324,62 +318,46 @@ impl Browser {
         }
         while let Ok(event) = self.rx.try_recv() {
             changed = true;
-            let result = match event {
-                Event::Environment(e) => self.create(e),
-                Event::Ready(c) => self.setup(c),
-                Event::Failed(e) => {
-                    self.error = Some(e);
-                    continue;
-                }
-                Event::Changed => {
-                    self.refresh();
-                    continue;
-                }
-                Event::Focus => {
-                    *focus = Focus::Workspace;
-                    continue;
-                }
-                Event::Location => {
-                    if self.visible {
-                        self.focus();
-                    }
-                    continue;
-                }
-                Event::Icon(mut data) => {
-                    unsafe {
-                        if !self.icon.is_null() {
-                            DestroyIcon(self.icon);
-                        }
-                        self.icon = if data.is_empty() {
-                            null_mut()
-                        } else {
-                            CreateIconFromResourceEx(
-                                data.as_mut_ptr(),
-                                data.len() as u32,
-                                1,
-                                0x30000,
-                                16,
-                                16,
-                                0,
-                            )
-                        };
-                    }
-                    continue;
-                }
-            };
-            if let Err(e) = result {
+            if let Err(e) = self.on_event(event, focus) {
                 self.error = Some(e.to_string());
             }
         }
         changed
     }
-    pub fn layout(&mut self, width: i32, height: i32) {
-        self.bounds = windows::Win32::Foundation::RECT {
-            left: 0,
-            top: 68,
-            right: width.max(1),
-            bottom: height.max(69),
-        };
+    fn on_event(&mut self, event: Event, focus: &mut Focus) -> windows::core::Result<()> {
+        match event {
+            Event::Environment(e) => self.create(e)?,
+            Event::Ready(c) => self.setup(c)?,
+            Event::Failed(e) => self.error = Some(e),
+            Event::Changed => self.refresh(),
+            Event::Focus => *focus = Focus::Workspace,
+            Event::Location => {
+                if self.visible {
+                    self.focus();
+                }
+            }
+            Event::Icon(mut data) => unsafe {
+                if !self.icon.is_null() {
+                    DestroyIcon(self.icon);
+                }
+                self.icon = if data.is_empty() {
+                    null_mut()
+                } else {
+                    CreateIconFromResourceEx(
+                        data.as_mut_ptr(),
+                        data.len() as u32,
+                        1,
+                        0x30000,
+                        16,
+                        16,
+                        0,
+                    )
+                };
+            },
+        }
+        Ok(())
+    }
+    fn resume_if_hidden(&self) {
         if !self.visible
             && let Some(v) = &self.view
             && let Ok(v) = v.cast::<ICoreWebView2_3>()
@@ -388,6 +366,15 @@ impl Browser {
                 let _ = v.Resume();
             }
         }
+    }
+    pub fn layout(&mut self, width: i32, height: i32) {
+        self.bounds = windows::Win32::Foundation::RECT {
+            left: 0,
+            top: 68,
+            right: width.max(1),
+            bottom: height.max(69),
+        };
+        self.resume_if_hidden();
         self.visible = true;
         unsafe {
             let left = navigation_width(width) + 9;
@@ -401,7 +388,7 @@ impl Browser {
     }
     pub fn hide(&mut self) {
         self.visible = false;
-        self.idle.get_or_insert_with(std::time::Instant::now);
+        self.idle.get_or_insert_with(Instant::now);
         unsafe {
             ShowWindow(self.edit, SW_HIDE);
             if let Some(c) = &self.controller {
@@ -415,30 +402,24 @@ impl Browser {
             let _ = reply.send(mcp::error("WebView2 unavailable or still starting"));
             return;
         };
-        if !self.visible
-            && let Ok(v) = v.cast::<ICoreWebView2_3>()
-        {
-            unsafe {
-                let _ = v.Resume();
-            }
-        }
+        self.resume_if_hidden();
         let duration = mcp::timeout(&req).unwrap_or_default();
         let wait = if req["name"] == "browser_wait" {
             duration
         } else {
-            std::time::Duration::ZERO
+            Duration::ZERO
         };
-        self.idle = Some(std::time::Instant::now() + wait + std::time::Duration::from_secs(15));
+        self.idle = Some(Instant::now() + wait + Duration::from_secs(15));
         if let Err(e) = crate::browser_mcp::dispatch(v, req, reply.clone()) {
             let _ = reply.send(mcp::error(&e.to_string()));
         }
     }
-    pub fn idle_deadline(&mut self) -> Option<std::time::Instant> {
+    pub fn idle_deadline(&mut self) -> Option<Instant> {
         if self.visible {
             return None;
         }
         if let Some(at) = self.idle
-            && at > std::time::Instant::now()
+            && at > Instant::now()
         {
             return Some(at);
         }
@@ -521,17 +502,7 @@ impl Browser {
     }
     pub fn tab_title(&self, dc: HDC, x: i32) -> String {
         if self.icon.is_null() {
-            label(
-                dc,
-                "◎",
-                RECT {
-                    left: x + 9,
-                    right: x + 29,
-                    top: 0,
-                    bottom: 34,
-                },
-                0xc1e76e,
-            );
+            label(dc, "◎", area(x + 9, 0, x + 29, 34), 0xc1e76e);
         } else {
             unsafe {
                 DrawIconEx(dc, x + 8, 9, self.icon, 16, 16, 0, null_mut(), DI_NORMAL);
@@ -544,12 +515,7 @@ impl Browser {
         }
     }
     pub fn draw(&self, dc: HDC, width: i32) {
-        let bar = RECT {
-            left: 0,
-            top: 34,
-            right: width,
-            bottom: 68,
-        };
+        let bar = area(0, 34, width, 68);
         fill(dc, bar, 0x1e1510);
         let nav = navigation_width(width);
         if nav != 0 {
@@ -570,23 +536,9 @@ impl Browser {
                 );
             }
         }
-        fill(
-            dc,
-            RECT {
-                left: nav + 1,
-                right: width - 5,
-                top: 38,
-                bottom: 64,
-            },
-            0x362b21,
-        );
+        fill(dc, area(nav + 1, 38, width - 5, 64), 0x362b21);
         if self.view.is_none() {
-            let r = RECT {
-                left: 0,
-                right: width,
-                top: 68,
-                bottom: self.bounds.bottom,
-            };
+            let r = area(0, 68, width, self.bounds.bottom);
             fill(dc, r, 0x17110e);
             label(
                 dc,
@@ -624,7 +576,6 @@ fn browser_addresses() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{Duration, Instant};
     use windows::Win32::System::Com::*;
 
     fn pump(app: &mut App, check: impl Fn(&Browser) -> bool) {
@@ -661,29 +612,8 @@ mod tests {
     fn webview_tabs() {
         unsafe {
             CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
-            let inst = GetModuleHandleW(null());
-            let h = CreateWindowExW(
-                0,
-                wide("STATIC").as_ptr(),
-                null(),
-                WS_POPUP | WS_CLIPCHILDREN,
-                0,
-                0,
-                1200,
-                760,
-                null_mut(),
-                null_mut(),
-                inst,
-                null(),
-            );
-            let mut app = App {
-                h,
-                inst,
-                tabs: vec![],
-                active: 0,
-                drag: false,
-                timer: None,
-            };
+            let mut app = App::for_test();
+            let h = app.h;
             app.open(TabKind::Shell, POWERSHELL).unwrap();
             assert_eq!(app.tabs[0].ratio, 500);
             assert!(app.shortcut(VK_B, true));
@@ -692,10 +622,12 @@ mod tests {
 
             pump(&mut app, |b| b.title == "Browser");
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let addr = listener.local_addr().unwrap().to_string();
+            let addr = format!("{}/restore?q=abc#part", listener.local_addr().unwrap());
+            let expected = format!("http://{addr}");
             let server = std::thread::spawn(move || {
                 use std::io::{Read, Write};
-                loop {
+                let mut visits = 0;
+                while visits < 2 {
                     let (mut sock, _) = listener.accept().unwrap();
                     sock.set_read_timeout(Some(Duration::from_millis(500)))
                         .unwrap();
@@ -703,8 +635,11 @@ mod tests {
                     if !matches!(sock.read(&mut bytes),Ok(n) if n>0) {
                         continue;
                     }
-                    sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n<title>AiCmd test</title>").unwrap();
-                    break;
+                    if !bytes.starts_with(b"GET /restore?q=abc ") {
+                        continue;
+                    }
+                    visits += 1;
+                    write!(sock,"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n<title>AiCmd test {visits}</title>").unwrap();
                 }
             });
             let edit = app.tabs[1].browser().unwrap().edit;
@@ -715,8 +650,30 @@ mod tests {
                 wParam: VK_RETURN as usize,
                 ..Default::default()
             }));
-            pump(&mut app, |b| b.title == "AiCmd test");
+            pump(&mut app, |b| b.title == "AiCmd test 1");
+            let saved = agent::Session::new().unwrap();
+            let mut store = restore::Store::test_store(&saved.dir);
+            let web_dir = std::env::current_dir().unwrap().join("src");
+            app.tabs[1].agent.directory = web_dir.clone();
+            app.tabs[1].ratio = 650;
+            store.save(&app, false).unwrap();
+            store.save(&app, true).unwrap();
+            app.tabs.clear();
+            app.active = 0;
+            assert!(store.restore(&mut app));
+            assert_eq!(app.tabs.len(), 2);
+            assert_eq!(app.active, 1);
+            assert_eq!(app.tabs[1].ratio, 650);
+            assert_eq!(app.tabs[1].agent.directory, web_dir);
+            assert_eq!(
+                app.tabs[1].browser().unwrap().current_url(),
+                Some(expected.as_str())
+            );
+            pump(&mut app, |b| b.title == "AiCmd test 2");
+            assert_eq!(app.tabs[1].browser().unwrap().url, expected);
+            let edit = app.tabs[1].browser().unwrap().edit;
             server.join().unwrap();
+            std::fs::remove_file(saved.dir.join("session.json")).unwrap();
             // A narrow split must keep the edit control entirely on the left.
             for width in [500, 1200, 1600] {
                 MoveWindow(h, 0, 0, width, 760, 1);
@@ -742,7 +699,7 @@ mod tests {
             assert_eq!(app.tabs[2].ratio, 700);
             pump(&mut app, |b| b.title == "Browser");
             assert!(app.shortcut(VK_W, true));
-            assert_eq!(app.tabs[1].browser().unwrap().title, "AiCmd test");
+            assert_eq!(app.tabs[1].browser().unwrap().title, "AiCmd test 2");
             app.close(1);
             assert_eq!(app.active, 0);
             drop(app);

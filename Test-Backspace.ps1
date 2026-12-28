@@ -11,6 +11,17 @@ try {
     Start-Sleep -Seconds 2
     $korean=-join ([char]0xd55c,[char]0xae00,[char]0xc785,[char]0xb825)
     foreach($pane in [LauncherProbe]::Panes($window)){
+        # An IME commit must reach the shell before queued WM_CHAR and Enter.
+        foreach($next in 0x102,0x286){
+            [void][LauncherProbe]::PostMessage($pane,0x102,39,1)
+            [void][LauncherProbe]::PostMessage($pane,0x286,0xd55c,1)
+            [void][LauncherProbe]::PostMessage($pane,$next,0xae00,1)
+            [LauncherProbe]::TypeLine($pane,"' | Set-Content -Encoding UTF8 -LiteralPath "+'$env:AICMD_PROBE')
+            $result=Wait-LauncherCondition {if(Test-Path -LiteralPath $file){Get-Content -LiteralPath $file -Encoding UTF8 -ErrorAction SilentlyContinue}} 'No IME result'
+            if($result -cne $korean.Substring(0,2)){throw "IME commit order failed: [$result]"}
+            "Pane $pane IME commit followed by $next passed"
+            Remove-Item -LiteralPath $file
+        }
         foreach($sample in @('hello world',"test $korean")){
             foreach($ch in ("'"+$sample).ToCharArray()){
                 [void][LauncherProbe]::PostMessage($pane,0x102,[int]$ch,0)

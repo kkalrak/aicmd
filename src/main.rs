@@ -6,6 +6,7 @@ mod job;
 mod mcp;
 mod panel;
 mod render;
+mod restore;
 mod shell;
 mod tab;
 use agent::NAMES;
@@ -129,6 +130,37 @@ struct App {
     drag: bool,
     timer: Option<std::time::Instant>,
 }
+fn set_cursor(cursor: windows_sys::core::PCWSTR) {
+    unsafe {
+        SetCursor(LoadCursorW(null_mut(), cursor));
+    }
+}
+fn child_window(parent: HWND, inst: HINSTANCE, class: &[u16], style: u32) -> HWND {
+    unsafe {
+        CreateWindowExW(
+            0,
+            class.as_ptr(),
+            null(),
+            WS_CHILD | style,
+            0,
+            0,
+            1,
+            1,
+            parent,
+            null_mut(),
+            inst,
+            null(),
+        )
+    }
+}
+fn area(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+    RECT {
+        left,
+        top,
+        right,
+        bottom,
+    }
+}
 fn fill(dc: HDC, r: RECT, rgb: u32) {
     unsafe {
         let b = CreateSolidBrush(rgb);
@@ -136,7 +168,10 @@ fn fill(dc: HDC, r: RECT, rgb: u32) {
         DeleteObject(b);
     }
 }
-fn label(dc: HDC, text: &str, mut rect: RECT, color: u32) {
+fn label(dc: HDC, text: &str, rect: RECT, color: u32) {
+    draw_text(dc, text, rect, color, DT_NOPREFIX);
+}
+fn draw_text(dc: HDC, text: &str, mut rect: RECT, color: u32, flags: u32) {
     unsafe {
         SetTextColor(dc, color);
         DrawTextW(
@@ -144,11 +179,21 @@ fn label(dc: HDC, text: &str, mut rect: RECT, color: u32) {
             wide(text).as_mut_ptr(),
             -1,
             &mut rect,
-            DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+            DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | flags,
         );
     }
 }
 impl App {
+    fn new(h: HWND, inst: HINSTANCE) -> Self {
+        Self {
+            h,
+            inst,
+            tabs: vec![],
+            active: 0,
+            drag: false,
+            timer: None,
+        }
+    }
     fn rect(&self) -> RECT {
         let mut r = RECT::default();
         unsafe {
@@ -172,107 +217,52 @@ impl App {
             SetBkMode(dc, TRANSPARENT as _);
             let old = SelectObject(dc, GetStockObject(DEFAULT_GUI_FONT));
             fill(dc, RECT { bottom: 34, ..r }, 0x17110e);
-            let split = self.tabs[self.active].split(r.right);
+            let tab = &self.tabs[self.active];
+            let split = tab.split(r.right);
             let bar = Launcher::new(split + 3, r.right);
-            fill(
-                dc,
-                RECT {
-                    left: split + 3,
-                    top: 34,
-                    right: r.right,
-                    bottom: bar.bottom,
-                },
-                0x1e1510,
-            );
-            for (i, mut button) in bar.buttons.into_iter().enumerate() {
-                let active = self.tabs[self.active].selection == i;
+            fill(dc, area(split + 3, 34, r.right, bar.bottom), 0x1e1510);
+            for (i, button) in bar.buttons.into_iter().enumerate() {
+                let active = tab.selection == i;
                 fill(dc, button, if active { 0x433c1c } else { 0x362b21 });
-                SetTextColor(
-                    dc,
-                    if !installed(i) {
-                        0x8d8073
-                    } else if active {
-                        0xc1e76e
-                    } else {
-                        0xf6eee4
-                    },
-                );
-                DrawTextW(
-                    dc,
-                    wide(LAUNCH_LABELS[i]).as_mut_ptr(),
-                    -1,
-                    &mut button,
-                    DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
-                );
+                let color = if !installed(i) {
+                    0x8d8073
+                } else if active {
+                    0xc1e76e
+                } else {
+                    0xf6eee4
+                };
+                draw_text(dc, LAUNCH_LABELS[i], button, color, DT_CENTER);
             }
             fill(
                 dc,
-                RECT {
-                    left: split - 3,
-                    right: split + 3,
-                    top: 34,
-                    ..r
-                },
+                area(split - 3, 34, split + 3, r.bottom),
                 if self.drag { 0xc1e76e } else { 0x362b21 },
             );
-            if let Some(b) = self.tabs[self.active].browser() {
+            if let Some(b) = tab.browser() {
                 b.draw(dc, split - 3);
             }
             let mut x = 0;
-            let cwd = std::env::current_dir().unwrap_or_default();
-            let folder = cwd.file_name().unwrap_or_default().to_string_lossy();
             for (i, t) in self.tabs.iter().enumerate().skip(first) {
                 if x + w > r.right - 36 {
                     break;
                 }
-                let rect = RECT {
-                    left: x + 1,
-                    top: 0,
-                    right: x + w - 1,
-                    bottom: 34,
-                };
+                let rect = area(x + 1, 0, x + w - 1, 34);
                 let selected = i == self.active;
                 fill(dc, rect, if selected { 0x2f241a } else { 0x211912 });
                 if selected {
                     fill(dc, RECT { bottom: 2, ..rect }, 0xc1e76e);
                 }
-                let title = if let Some(b) = t.browser() {
-                    b.tab_title(dc, x)
+                let (title, offset) = if let Some(b) = t.browser() {
+                    (b.tab_title(dc, x), 30)
                 } else {
-                    format!(">_  {} · {}", NAMES[t.selection], folder)
+                    (format!(">_  {} · {}", NAMES[t.selection], t.folder()), 11)
                 };
-                label(
-                    dc,
-                    &title,
-                    RECT {
-                        left: x + if t.browser().is_some() { 30 } else { 11 },
-                        right: x + w - 23,
-                        ..rect
-                    },
-                    if selected { 0xf6eee4 } else { 0xbbab99 },
-                );
-                label(
-                    dc,
-                    "×",
-                    RECT {
-                        left: x + w - 19,
-                        ..rect
-                    },
-                    0xbba795,
-                );
+                let color = if selected { 0xf6eee4 } else { 0xbbab99 };
+                label(dc, &title, area(x + offset, 0, x + w - 23, 34), color);
+                label(dc, "×", area(x + w - 19, 0, rect.right, 34), 0xbba795);
                 x += w;
             }
-            label(
-                dc,
-                "＋",
-                RECT {
-                    left: x + 10,
-                    top: 0,
-                    right: x + 38,
-                    bottom: 34,
-                },
-                0xc1e76e,
-            );
+            label(dc, "＋", area(x + 10, 0, x + 38, 34), 0xc1e76e);
             SelectObject(dc, old);
             ReleaseDC(self.h, dc);
         }
@@ -289,6 +279,9 @@ impl App {
         self.tabs[self.active].restore_focus();
     }
     fn select(&mut self, i: usize) {
+        // Menu dispatch may commit IME text while the outer message loop is paused.
+        // Deliver it before transfer_views reuses the terminal window handles.
+        self.drain_sent_chars();
         if let Ok([old, new]) = self.tabs.get_disjoint_mut([self.active, i]) {
             old.transfer_views(new);
         }
@@ -297,7 +290,10 @@ impl App {
         self.focus();
     }
     fn open(&mut self, kind: TabKind, selection: usize) -> anyhow::Result<()> {
-        let tab = Tab::new(self.h, self.inst, &self.tabs, kind, selection)?;
+        self.open_saved(restore::SavedTab::new(kind)?, selection)
+    }
+    fn open_saved(&mut self, saved: restore::SavedTab, selection: usize) -> anyhow::Result<()> {
+        let tab = Tab::new(self.h, self.inst, &self.tabs, saved, selection)?;
         self.tabs.push(tab);
         self.select(self.tabs.len() - 1);
         Ok(())
@@ -396,17 +392,20 @@ impl App {
         }
         true
     }
+    fn drain_sent_chars(&mut self) {
+        for ch in panel::take_sent_chars() {
+            self.tabs[self.active].terminals().any(|p| p.key(&ch));
+        }
+    }
     fn handle(&mut self, msg: &MSG) -> bool {
+        self.drain_sent_chars();
         let x = msg.lParam as i16 as i32;
         let y = (msg.lParam >> 16) as i16 as i32;
         if msg.message == WM_MOUSEWHEEL {
             let delta = (msg.wParam >> 16) as i16 as i32;
-            for pane in self.tabs[self.active].terminals() {
-                if pane.wheel_at(POINT { x, y }, delta) {
-                    return true;
-                }
-            }
-            return false;
+            return self.tabs[self.active]
+                .terminals()
+                .any(|pane| pane.wheel_at(POINT { x, y }, delta));
         }
         if msg.message == browser::SHORTCUT && msg.hwnd == self.h {
             self.shortcut(msg.wParam as u16, msg.lParam != 0);
@@ -454,51 +453,40 @@ impl App {
                     self.select(i);
                 }
             }
-            WM_LBUTTONDOWN | WM_MOUSEMOVE
-                if !self.drag
-                    && y >= 34
-                    && x >= self.tabs[self.active].split(self.rect().right) + 3 =>
-            {
+            WM_LBUTTONDOWN | WM_MOUSEMOVE => {
                 let right = self.rect().right;
-                let bar = Launcher::new(self.tabs[self.active].split(right) + 3, right);
-                let hit = bar.hit(x, y).filter(|&i| installed(i));
-                if msg.message == WM_MOUSEMOVE {
-                    unsafe {
-                        SetCursor(LoadCursorW(
-                            null_mut(),
-                            if hit.is_some() { IDC_HAND } else { IDC_ARROW },
-                        ));
+                let tab = &self.tabs[self.active];
+                let split = tab.split(right);
+                let click = msg.message == WM_LBUTTONDOWN;
+                if !self.drag && y >= 34 && x >= split + 3 {
+                    let hit = Launcher::new(split + 3, right)
+                        .hit(x, y)
+                        .filter(|&i| installed(i));
+                    if !click {
+                        set_cursor(if hit.is_some() { IDC_HAND } else { IDC_ARROW });
+                    } else if let Some(i) = hit {
+                        self.prefill_here(i);
                     }
-                } else if let Some(i) = hit {
-                    self.prefill_here(i);
-                }
-            }
-            WM_LBUTTONDOWN | WM_MOUSEMOVE
-                if !self.drag
-                    && self.tabs[self.active].browser().is_some()
-                    && x < self.tabs[self.active].split(self.rect().right) - 3 =>
-            {
-                if msg.message == WM_LBUTTONDOWN
-                    && y < 68
-                    && let Some(b) = self.tabs[self.active].browser()
+                } else if !self.drag
+                    && x < split - 3
+                    && let Some(b) = tab.browser()
                 {
-                    b.click(x);
-                }
-            }
-            WM_LBUTTONDOWN => {
-                self.drag = true;
-                unsafe {
-                    SetCapture(self.h);
-                }
-            }
-            WM_MOUSEMOVE if y >= 34 || self.drag => {
-                unsafe {
-                    SetCursor(LoadCursorW(null_mut(), IDC_SIZEWE));
-                }
-                if self.drag {
-                    self.tabs[self.active].ratio =
-                        (x * 1000 / self.rect().right.max(1)).clamp(150, 850);
-                    self.layout();
+                    if click && y < 68 {
+                        b.click(x);
+                    }
+                } else if click {
+                    self.drag = true;
+                    unsafe {
+                        SetCapture(self.h);
+                    }
+                } else if y >= 34 || self.drag {
+                    set_cursor(IDC_SIZEWE);
+                    if self.drag {
+                        self.tabs[self.active].ratio = (x * 1000 / right.max(1)).clamp(150, 850);
+                        self.layout();
+                    }
+                } else {
+                    return false;
                 }
             }
             WM_LBUTTONUP if self.drag => {
@@ -553,25 +541,39 @@ fn run() -> anyhow::Result<()> {
         );
         anyhow::ensure!(!h.is_null(), "Window creation failed");
         ROOT.store(h as usize, Ordering::Relaxed);
-        let mut app = App {
-            h,
-            inst,
-            tabs: vec![],
-            active: 0,
-            drag: false,
-            timer: None,
+        let mut app = App::new(h, inst);
+        let arg = std::env::args().nth(1);
+        let mut store = if arg.is_none() {
+            restore::Store::local()
+        } else {
+            None
         };
-        let kind = startup_kind(std::env::args().nth(1).as_deref());
-        app.open(TabKind::Shell, kind)?;
+        if !store.as_ref().is_some_and(|s| s.restore(&mut app)) {
+            app.open(TabKind::Shell, startup_kind(arg.as_deref()))?;
+        }
+        const SAVE_TIMER: usize = 2;
+        if store.is_some() {
+            SetTimer(h, SAVE_TIMER, 2000, None);
+        }
         ShowWindow(h, SW_SHOW);
         app.focus();
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
-            if !app.handle(&msg) {
+            if msg.hwnd == h && msg.message == WM_TIMER && msg.wParam == SAVE_TIMER {
+                if let Some(store) = &mut store {
+                    let _ = store.save(&app, false);
+                }
+            } else if !app.handle(&msg) {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
             app.tick();
+        }
+        if let Some(store) = &mut store {
+            KillTimer(h, SAVE_TIMER);
+            if let Err(e) = store.save(&app, true) {
+                alert(&format!("세션 저장 실패: {e}"));
+            }
         }
         drop(app);
         DestroyWindow(h);
@@ -615,5 +617,30 @@ fn launcher_hit_regions() {
             assert!(r.bottom <= bar.bottom);
         }
         assert_eq!(bar.hit(299, 50), None);
+    }
+}
+
+#[cfg(test)]
+impl App {
+    fn for_test() -> Self {
+        unsafe {
+            let inst = GetModuleHandleW(null());
+            let h = CreateWindowExW(
+                0,
+                wide("STATIC").as_ptr(),
+                null(),
+                WS_POPUP | WS_CLIPCHILDREN,
+                0,
+                0,
+                1200,
+                760,
+                null_mut(),
+                null_mut(),
+                inst,
+                null(),
+            );
+            assert!(!h.is_null());
+            Self::new(h, inst)
+        }
     }
 }

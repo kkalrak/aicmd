@@ -123,26 +123,39 @@ pub fn call(name: &str, token: &str, req: &Value) -> io::Result<Value> {
     BufReader::new(f).read_line(&mut s)?;
     Ok(serde_json::from_str(&s)?)
 }
+fn shell_tools() -> Value {
+    let duration = json!({"type":"integer","minimum":1,"maximum":300000,"default":45000,"description":"Maximum wait in milliseconds. Timeout leaves the command running."});
+    let line = json!({"type":"string","minLength":1,"maxLength":4096});
+    let cell = json!({"type":"integer","minimum":1});
+    let count = json!({"type":"integer","minimum":1,"maximum":50});
+    let tool = |name: &str, description: &str, properties: Value, required: &[&str]| {
+        let mut schema =
+            json!({"type":"object","properties":properties,"additionalProperties":false});
+        if !required.is_empty() {
+            schema["required"] = json!(required);
+        }
+        json!({"name":name,"description":description,"inputSchema":schema})
+    };
+    json!({"tools":[
+    tool("shell_run","Run one complete PowerShell line and wait for completion. Returns output, exit, screen, command_id and revision. For interactive programs use a short timeout_ms. If running, continue with shell_wait.",json!({"command":line,"timeout_ms":duration}),&["command"]),
+    tool("shell_wait","Wait without polling or re-running. Default until=completion returns immediately if idle. For until=change pass the previous revision to catch changes between calls. Returns event completed, changed or timeout with the latest screen.",json!({"until":{"type":"string","enum":["completion","change"]},"revision":{"type":"string"},"command_id":{"type":"integer","minimum":0},"timeout_ms":duration}),&[]),
+    tool("shell_read","Read latest command status, directory and terminal output.",json!({}),&[]),
+    tool("shell_screen","Inspect the visible left terminal grid, cursor, scroll offset and mouse tracking. Each lines entry is one row. Coordinates start at column 1, row 1 in the top left. Wide characters occupy two cells.",json!({}),&[]),
+    tool("shell_type","Type literal single-line text into this tab's left terminal without pressing Enter. Check shell_screen first.",json!({"text":line}),&["text"]),
+    tool("shell_key","Send one key or chord to the left terminal, e.g. enter, escape, tab, shift+tab, space, backspace, delete, insert, left, up, home, end, pageup, pagedown, F1-F12, ctrl+c, ctrl+left, alt+b. Enter submits the current line.",json!({"key":{"type":"string","minLength":1,"maxLength":32},"count":count}),&["key"]),
+    tool("shell_mouse","Mouse input at 1-based terminal cells from shell_screen. Drag requires to_x and to_y. Without app mouse tracking, left click on the prompt row moves the caret, double_click selects a word, drag selects text, wheel scrolls history. No desktop input.",json!({"action":{"type":"string","enum":["click","double_click","move","drag","scroll_up","scroll_down"]},"button":{"type":"string","enum":["left","middle","right"]},"x":cell,"y":cell,"to_x":cell,"to_y":cell,"count":count}),&["action","x","y"]),
+    tool("shell_interrupt","Send Ctrl+C to a running agent command.",json!({}),&[])
+    ]})
+}
 fn reply(req: Value, kind: TabKind) -> Option<Value> {
     let id = req.get("id")?;
-    let empty = json!({"type":"object","properties":{},"additionalProperties":false});
-    let duration = json!({"type":"integer","minimum":1,"maximum":300000,"default":45000,"description":"Maximum wait in milliseconds. Timeout leaves the command running."});
     let result = match req["method"].as_str()? {
         "initialize" => {
             json!({"protocolVersion":req["params"]["protocolVersion"],"instructions":kind.guide(),"capabilities":{"tools":{}},"serverInfo":{"name":"aicmd","version":env!("CARGO_PKG_VERSION")}})
         }
         "ping" => json!({}),
         "tools/list" if kind == TabKind::Browser => crate::browser_mcp::tools(),
-        "tools/list" => json!({"tools":[
-        {"name":"shell_run","description":"Run one complete PowerShell line and wait for completion. Returns output, exit, screen, command_id and revision. For interactive programs use a short timeout_ms. If running, continue with shell_wait.","inputSchema":{"type":"object","properties":{"command":{"type":"string","minLength":1,"maxLength":4096},"timeout_ms":duration},"required":["command"],"additionalProperties":false}},
-        {"name":"shell_wait","description":"Wait without polling or re-running. Default until=completion returns immediately if idle. For until=change pass the previous revision to catch changes between calls. Returns event completed, changed or timeout with the latest screen.","inputSchema":{"type":"object","properties":{"until":{"type":"string","enum":["completion","change"]},"revision":{"type":"string"},"command_id":{"type":"integer","minimum":0},"timeout_ms":duration},"additionalProperties":false}},
-        {"name":"shell_read","description":"Read latest command status, directory and terminal output.","inputSchema":empty},
-        {"name":"shell_screen","description":"Inspect the visible left terminal grid, cursor, scroll offset and mouse tracking. Each lines entry is one row. Coordinates start at column 1, row 1 in the top left. Wide characters occupy two cells.","inputSchema":empty},
-        {"name":"shell_type","description":"Type literal single-line text into this tab's left terminal without pressing Enter. Check shell_screen first.","inputSchema":{"type":"object","properties":{"text":{"type":"string","minLength":1,"maxLength":4096}},"required":["text"],"additionalProperties":false}},
-        {"name":"shell_key","description":"Send one key or chord to the left terminal, e.g. enter, escape, tab, shift+tab, space, backspace, delete, insert, left, up, home, end, pageup, pagedown, F1-F12, ctrl+c, ctrl+left, alt+b. Enter submits the current line.","inputSchema":{"type":"object","properties":{"key":{"type":"string","minLength":1,"maxLength":32},"count":{"type":"integer","minimum":1,"maximum":50}},"required":["key"],"additionalProperties":false}},
-        {"name":"shell_mouse","description":"Mouse input at 1-based terminal cells from shell_screen. Drag requires to_x and to_y. Without app mouse tracking, left click on the prompt row moves the caret, double_click selects a word, drag selects text, wheel scrolls history. No desktop input.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["click","double_click","move","drag","scroll_up","scroll_down"]},"button":{"type":"string","enum":["left","middle","right"]},"x":{"type":"integer","minimum":1},"y":{"type":"integer","minimum":1},"to_x":{"type":"integer","minimum":1},"to_y":{"type":"integer","minimum":1},"count":{"type":"integer","minimum":1,"maximum":50}},"required":["action","x","y"],"additionalProperties":false}},
-        {"name":"shell_interrupt","description":"Send Ctrl+C to a running agent command.","inputSchema":empty}
-        ]}),
+        "tools/list" => shell_tools(),
         "tools/call" => {
             let data = std::env::var("AICMD_PIPE")
                 .map_err(io::Error::other)

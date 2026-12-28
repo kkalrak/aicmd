@@ -16,8 +16,8 @@ use alacritty_terminal::{
 use serde_json::{Value, json};
 use std::{
     hash::{DefaultHasher, Hash, Hasher},
-    path::Path,
-    ptr::{null, null_mut},
+    path::{Path, PathBuf},
+    ptr::null_mut,
     sync::mpsc,
     thread,
     time::{Duration, Instant},
@@ -29,11 +29,21 @@ use windows_sys::Win32::{
     UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 mod control;
+#[cfg(test)]
+mod typing_tests;
 fn backspace(ctrl: bool) -> &'static str {
     // ConPTY maps DEL to Backspace and BS to Ctrl+Backspace.
     if ctrl { "\x08" } else { "\x7f" }
 }
-const INPUT_CHAR: u32 = WM_APP + 6;
+// IME commits can arrive synchronously inside DispatchMessage/GetMessage.
+// Save them until the next safe point, ahead of any queued Enter or Backspace.
+thread_local! {
+    static SENT_CHARS: std::cell::RefCell<Vec<MSG>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+pub fn take_sent_chars() -> Vec<MSG> {
+    SENT_CHARS.take()
+}
 unsafe extern "system" fn window(h: HWND, m: u32, w: usize, l: isize) -> isize {
     unsafe {
         match m {
@@ -48,8 +58,17 @@ unsafe extern "system" fn window(h: HWND, m: u32, w: usize, l: isize) -> isize {
                 PostMessageW(h, WM_APP + 7, 0, 0);
                 0
             }
-            WM_CHAR => {
-                PostMessageW(h, INPUT_CHAR, w, l);
+            WM_CHAR | WM_IME_CHAR => {
+                SENT_CHARS.with_borrow_mut(|chars| {
+                    chars.push(MSG {
+                        hwnd: h,
+                        message: m,
+                        wParam: w,
+                        lParam: l,
+                        ..Default::default()
+                    })
+                });
+                wake();
                 0
             }
             WM_ERASEBKGND => 1,
@@ -101,10 +120,12 @@ struct Console {
     term: Term<Events>,
     parser: Processor,
     high: Option<u16>,
+    pending_input: Vec<u8>,
     titles: mpsc::Receiver<String>,
     ready: bool,
     initialized: bool,
     selected: Option<usize>,
+    changed_dir: Option<String>,
     cwd: String,
     id: u64,
     exit: Option<i32>,
@@ -133,10 +154,12 @@ impl Console {
             term,
             parser: Processor::new(),
             high: None,
+            pending_input: Vec::new(),
             titles,
             ready: false,
             initialized: false,
             selected: None,
+            changed_dir: None,
             cwd: String::new(),
             id: 0,
             exit: None,
@@ -176,7 +199,20 @@ impl Console {
         if text.contains('\r') {
             self.ready = false;
         }
-        let _ = self.shell.input.try_send(text.as_bytes().to_vec());
+        self.pending_input.extend_from_slice(text.as_bytes());
+        self.flush_input();
+    }
+    // Preserve keyboard order when the PTY writer is temporarily busy. Retrying
+    // on a timer also works for a quiet CLI that produces no output.
+    fn flush_input(&mut self) {
+        if !self.pending_input.is_empty()
+            && let Err(mpsc::TrySendError::Full(bytes)) = self
+                .shell
+                .input
+                .try_send(std::mem::take(&mut self.pending_input))
+        {
+            self.pending_input = bytes;
+        }
     }
     fn char(&mut self, unit: u16) {
         if (0xd800..=0xdbff).contains(&unit) {
@@ -286,7 +322,11 @@ impl Console {
                 } else {
                     self.id += 1;
                     let file = dir.join("request.json");
-                    if std::fs::write(&file, json!({"id":self.id,"command":command}).to_string())
+                    if !self.pending_input.is_empty()
+                        || std::fs::write(
+                            &file,
+                            json!({"id":self.id,"command":command}).to_string(),
+                        )
                         .is_err()
                         || self.shell.input.try_send(b"\x1b[24~".to_vec()).is_err()
                     {
@@ -312,6 +352,7 @@ impl Console {
         let _ = reply.send(result);
     }
     fn poll(&mut self, dirty: &mut bool) -> bool {
+        self.flush_input();
         for n in 0..32 {
             match self.shell.out.try_recv() {
                 Ok(bytes) => {
@@ -341,9 +382,17 @@ impl Console {
             *dirty = true;
         }
         while let Ok(t) = self.titles.try_recv() {
-            if t.contains("AiLauncherReady|") {
+            if let Some((_, ready)) = t.split_once("AiLauncherReady|") {
                 self.ready = true;
                 self.initialized = true;
+                if let Some((_, path)) = ready.split_once('|') {
+                    self.changed_dir = Some(path.into());
+                }
+                continue;
+            }
+            if let Some((_, path)) = t.split_once("AiLauncherCwd|") {
+                self.changed_dir = Some(path.into());
+                continue;
             }
             if let Some((_, arg)) = t.split_once("AiLauncherSelected|") {
                 self.selected = arg
@@ -367,7 +416,9 @@ impl Console {
             if let Some((_, rest)) = t.split_once("AiCmd|") {
                 let fields: Vec<_> = rest.splitn(4, '|').collect();
                 if fields.len() == 4 {
+                    self.initialized = true;
                     self.cwd = fields[3].into();
+                    self.changed_dir = Some(self.cwd.clone());
                     if !self.running || fields[1].parse::<u64>() == Ok(self.id) {
                         self.ready = true;
                         self.running = false;
@@ -433,6 +484,7 @@ impl Console {
 }
 pub struct Panel {
     pub hwnd: HWND,
+    pub directory: PathBuf,
     console: Option<Console>,
     loading: Option<mpsc::Receiver<anyhow::Result<Shell>>>,
     size: Size,
@@ -441,9 +493,13 @@ pub struct Panel {
     dirty: bool,
     status: String,
     queued: Option<usize>,
+    startup_text: Vec<u16>,
 }
 impl Panel {
     pub fn prefill(&mut self, kind: usize) {
+        if !self.startup_text.is_empty() {
+            return;
+        }
         if self.loading.is_some()
             || self
                 .console
@@ -455,6 +511,19 @@ impl Panel {
     }
     pub fn take_selection(&mut self) -> Option<usize> {
         self.console.as_mut()?.selected.take()
+    }
+    pub fn update_directory(&mut self) -> bool {
+        if let Some(path) = self.take_changed_dir().map(PathBuf::from)
+            && path.is_absolute()
+            && path != self.directory
+        {
+            self.directory = path;
+            return true;
+        }
+        false
+    }
+    fn take_changed_dir(&mut self) -> Option<String> {
+        self.console.as_mut()?.changed_dir.take()
     }
     pub fn new(
         parent: HWND,
@@ -470,29 +539,21 @@ impl Panel {
                 hCursor: LoadCursorW(null_mut(), IDC_IBEAM),
                 ..Default::default()
             });
-            CreateWindowExW(
-                0,
-                cls.as_ptr(),
-                null(),
-                WS_CHILD,
-                0,
-                0,
-                1,
-                1,
-                parent,
-                null_mut(),
-                instance,
-                null(),
-            )
+            crate::child_window(parent, instance, &cls, 0)
         };
         anyhow::ensure!(!hwnd.is_null(), "Pane creation failed");
+        Ok(Self::start(hwnd, cmd))
+    }
+    fn start(hwnd: HWND, cmd: portable_pty::CommandBuilder) -> Self {
+        let directory = cmd.get_cwd().map(PathBuf::from).unwrap_or_default();
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || {
             let _ = tx.send(Shell::start(cmd, Size(80, 30)));
             wake();
         });
-        Ok(Self {
+        Self {
             hwnd,
+            directory,
             console: None,
             loading: Some(rx),
             queued: None,
@@ -501,7 +562,8 @@ impl Panel {
             renderer: None,
             dirty: true,
             status: "Starting…".into(),
-        })
+            startup_text: Vec::new(),
+        }
     }
     // Keep the two visible Direct2D targets alive across tab changes.
     // The PTY, terminal grid and selection always stay with their tab.
@@ -581,6 +643,14 @@ impl Panel {
         {
             c.send(["\x1b[20~", "\x1b[21~", "\x1b[23~", "\x1b[24~"][kind]);
         }
+        if let Some(c) = &mut self.console
+            && c.initialized
+            && !self.startup_text.is_empty()
+        {
+            for ch in self.startup_text.drain(..) {
+                c.char(ch);
+            }
+        }
         if visible && self.dirty {
             self.paint();
             self.dirty = false;
@@ -597,10 +667,17 @@ impl Panel {
                 w.deadline
             }
         });
-        [feedback, pending, c.parser.sync_timeout().sync_timeout()]
-            .into_iter()
-            .flatten()
-            .min()
+        let retry =
+            (!c.pending_input.is_empty()).then(|| Instant::now() + Duration::from_millis(10));
+        [
+            retry,
+            feedback,
+            pending,
+            c.parser.sync_timeout().sync_timeout(),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
     fn paint(&mut self) {
         if let Some(c) = &self.console {
@@ -703,19 +780,43 @@ impl Panel {
         if msg.hwnd != self.hwnd {
             return false;
         }
+        if !matches!(msg.message, WM_CHAR | WM_IME_CHAR | WM_KEYDOWN) {
+            return false;
+        }
+        if self.loading.is_some() || self.console.as_ref().is_some_and(|c| !c.initialized) {
+            // Keep the draft, but never replay a delayed submission or shortcut.
+            match (msg.message, msg.wParam as u16) {
+                (WM_CHAR | WM_IME_CHAR, ch) if ch >= 32 && ch != 127 => {
+                    self.queued = None;
+                    self.startup_text.push(ch);
+                    return true;
+                }
+                (WM_CHAR | WM_IME_CHAR, 8) | (WM_KEYDOWN, VK_BACK) => {
+                    if let Some(0xdc00..=0xdfff) = self.startup_text.pop()
+                        && matches!(self.startup_text.last(), Some(0xd800..=0xdbff))
+                    {
+                        self.startup_text.pop();
+                    }
+                    return true;
+                }
+                (WM_CHAR, 3) | (WM_KEYDOWN, VK_ESCAPE) => {
+                    self.startup_text.clear();
+                    self.queued = None;
+                    return true;
+                }
+                _ => return matches!(msg.message, WM_CHAR | WM_IME_CHAR),
+            }
+        }
         let Some(c) = &mut self.console else {
             return false;
         };
-        if !matches!(msg.message, WM_CHAR | INPUT_CHAR | WM_KEYDOWN) {
-            return false;
-        }
         self.dirty = true;
         // Consume the key before TranslateMessage can turn it into an interrupt.
         // Also handle Ctrl+C delivered directly as a character.
         let copy_key = msg.message == WM_KEYDOWN
             && msg.wParam == VK_C as usize
             && unsafe { GetKeyState(VK_CONTROL as i32) < 0 };
-        if copy_key || (matches!(msg.message, WM_CHAR | INPUT_CHAR) && msg.wParam == 3) {
+        if copy_key || (matches!(msg.message, WM_CHAR | WM_IME_CHAR) && msg.wParam == 3) {
             if msg.lParam & (1 << 30) != 0 {
                 return true;
             }
@@ -731,10 +832,10 @@ impl Panel {
             return true;
         }
         match msg.message {
-            WM_CHAR | INPUT_CHAR if msg.wParam == 8 => {
+            WM_CHAR | WM_IME_CHAR if msg.wParam == 8 => {
                 c.send(backspace(unsafe { GetKeyState(VK_CONTROL as i32) < 0 }))
             }
-            WM_CHAR | INPUT_CHAR => c.char(msg.wParam as u16),
+            WM_CHAR | WM_IME_CHAR => c.char(msg.wParam as u16),
             WM_KEYDOWN => {
                 let ctrl = unsafe { GetKeyState(VK_CONTROL as i32) < 0 };
                 let shift = unsafe { GetKeyState(VK_SHIFT as i32) < 0 };
@@ -822,7 +923,7 @@ fn copy(hwnd: HWND, s: &str) {
 mod tests {
     use super::*;
     use crate::{agent::Session, mcp};
-    fn pump(c: &mut Console, done: impl Fn(&Console) -> bool) {
+    pub(super) fn pump(c: &mut Console, done: impl Fn(&Console) -> bool) {
         let start = Instant::now();
         while !done(c) {
             assert!(
@@ -976,7 +1077,6 @@ mod tests {
 mod tab_tests {
     use super::*;
     use crate::App;
-    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     fn until(app: &mut App, check: impl Fn(&App) -> bool) {
         let at = Instant::now();
         while !check(app) {
@@ -994,32 +1094,8 @@ mod tab_tests {
             panel
         }
 
-        let inst = unsafe { GetModuleHandleW(null()) };
-        let h = unsafe {
-            CreateWindowExW(
-                0,
-                wide("STATIC").as_ptr(),
-                null(),
-                WS_POPUP | WS_CLIPCHILDREN,
-                0,
-                0,
-                1200,
-                760,
-                null_mut(),
-                null_mut(),
-                inst,
-                null(),
-            )
-        };
-        assert!(!h.is_null());
-        let mut app = App {
-            h,
-            inst,
-            tabs: vec![],
-            active: 0,
-            drag: false,
-            timer: None,
-        };
+        let mut app = App::for_test();
+        let h = app.h;
         app.open(crate::TabKind::Shell, crate::startup_kind(None))
             .unwrap();
         app.tabs[0].ratio = 400;
@@ -1031,10 +1107,72 @@ mod tab_tests {
             assert!(tab.agent.queued.is_none());
         }
         until(&mut app, |a| {
-            a.tabs
-                .iter()
-                .all(|t| shell(t).console.as_ref().is_some_and(|c| c.ready))
+            a.tabs.iter().all(|t| {
+                shell(t).console.as_ref().is_some_and(|c| c.ready)
+                    && t.agent.console.as_ref().is_some_and(|c| c.ready)
+            })
         });
+        // A background tab follows its own launcher, independent of the active tab.
+        let original = app.tabs[1].folder().into_owned();
+        let dir = app.tabs[0].session.dir.join("한글 작업");
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.to_string_lossy().replace('\'', "''");
+        app.tabs[0]
+            .agent
+            .console
+            .as_mut()
+            .unwrap()
+            .send(&format!("Push-Location -LiteralPath '{path}'\r"));
+        until(&mut app, |a| a.tabs[0].folder() == "한글 작업");
+        assert_eq!(app.tabs[1].folder(), original);
+        app.tabs[0]
+            .agent
+            .console
+            .as_mut()
+            .unwrap()
+            .send("Pop-Location\r");
+        until(&mut app, |a| a.tabs[0].folder() == original);
+        // Save two independent working directories and re-create both shells.
+        let state = crate::agent::Session::new().unwrap();
+        let restored_dir = state.dir.join("오른쪽 작업");
+        std::fs::create_dir(&restored_dir).unwrap();
+        let escaped = restored_dir.to_string_lossy().replace('\'', "''");
+        app.tabs[0]
+            .agent
+            .console
+            .as_mut()
+            .unwrap()
+            .send(&format!("Set-Location -LiteralPath '{escaped}'\r"));
+        let crate::Workspace::Shell(left) = &mut app.tabs[0].workspace else {
+            panic!()
+        };
+        left.console.as_mut().unwrap().send("cd src\r");
+        let src = std::env::current_dir().unwrap().join("src");
+        until(&mut app, |a| {
+            a.tabs[0].agent.directory == restored_dir && shell(&a.tabs[0]).directory == src
+        });
+        app.select(0);
+        let mut store = crate::restore::Store::test_store(&state.dir);
+        store.save(&app, true).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+        app.tabs.clear();
+        assert!(store.restore(&mut app));
+        assert_eq!(app.active, 0);
+        assert_eq!(app.tabs.len(), 2);
+        assert_eq!(app.tabs[0].folder(), "오른쪽 작업");
+        assert_eq!(app.tabs[1].folder(), original);
+        until(&mut app, |a| {
+            a.tabs.iter().all(|t| {
+                shell(t).console.as_ref().is_some_and(|c| c.ready)
+                    && t.agent.console.as_ref().is_some_and(|c| c.ready)
+            })
+        });
+        assert_eq!(
+            shell(&app.tabs[0]).console.as_ref().unwrap().cwd,
+            src.to_string_lossy()
+        );
+        assert_eq!(app.tabs[0].agent.directory, restored_dir);
+        std::fs::remove_file(state.dir.join("session.json")).unwrap();
         let mut replies = Vec::new();
         for (i, t) in app.tabs.iter_mut().enumerate() {
             let (tx, rx) = mpsc::channel();
@@ -1059,6 +1197,33 @@ mod tab_tests {
                 "{value}"
             );
         }
+        app.select(1);
+        // A synchronous commit can arrive inside the new-tab popup, after
+        // App::handle has drained its queue but before the HWND is reused.
+        let old_agent = app.tabs[1].agent.hwnd;
+        SENT_CHARS.with_borrow_mut(|chars| {
+            chars.push(MSG {
+                hwnd: old_agent,
+                message: WM_IME_CHAR,
+                wParam: '봄' as usize,
+                ..Default::default()
+            })
+        });
+        app.select(0);
+        app.handle(&MSG {
+            hwnd: app.tabs[0].agent.hwnd,
+            message: WM_CHAR,
+            wParam: '꽃' as usize,
+            ..Default::default()
+        });
+        let draft =
+            |tab: &crate::Tab| tab.agent.console.as_ref().unwrap().screen()["lines"].to_string();
+        until(&mut app, |a| draft(&a.tabs[0]).contains('꽃'));
+        assert!(
+            !draft(&app.tabs[0]).contains('봄'),
+            "IME text crossed into the new tab"
+        );
+        until(&mut app, |a| draft(&a.tabs[1]).contains('봄'));
         let mut durations = vec![];
         for i in 0..100 {
             let start = Instant::now();
@@ -1092,6 +1257,12 @@ mod tab_tests {
         );
         assert!(r["output"].as_str().unwrap().starts_with("123"));
         drop(app);
+        for _ in 0..100 {
+            if std::fs::remove_dir(&restored_dir).is_ok() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
         unsafe {
             DestroyWindow(h);
         }

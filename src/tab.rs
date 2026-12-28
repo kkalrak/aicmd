@@ -1,5 +1,5 @@
 use crate::{Launcher, POWERSHELL, agent::Session, browser::Browser, mcp, panel::Panel};
-use std::time::Instant;
+use std::{borrow::Cow, time::Instant};
 use windows_sys::Win32::{
     Foundation::{HINSTANCE, HWND, RECT},
     UI::{
@@ -8,7 +8,7 @@ use windows_sys::Win32::{
     },
 };
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum TabKind {
     Shell,
     Browser,
@@ -28,7 +28,7 @@ impl TabKind {
         }
     }
 
-    fn default_ratio(self) -> i32 {
+    pub fn default_ratio(self) -> i32 {
         match self {
             Self::Shell => 500,
             Self::Browser => 700,
@@ -58,27 +58,42 @@ pub struct Tab {
 }
 
 impl Tab {
+    pub fn folder(&self) -> Cow<'_, str> {
+        let path = &self.agent.directory;
+        path.file_name()
+            .unwrap_or(path.as_os_str())
+            .to_string_lossy()
+    }
+
     pub fn new(
         parent: HWND,
         inst: HINSTANCE,
         tabs: &[Self],
-        kind: TabKind,
+        saved: crate::restore::SavedTab,
         selection: usize,
     ) -> anyhow::Result<Self> {
         let session = Session::new()?;
         let bridge = mcp::Bridge::new(&session.pipe, session.token.clone())?;
-        let mut agent = Panel::new(parent, inst, session.launcher(kind)?)?;
+        let kind = saved.kind;
+        let mut launcher = session.launcher(kind)?;
+        launcher.cwd(&saved.agent_dir);
+        let mut agent = Panel::new(parent, inst, launcher)?;
         let (workspace, focus) = match kind {
             TabKind::Shell => {
-                let shell = Panel::new(parent, inst, session.shell()?)?;
+                let mut cmd = session.shell()?;
+                if let Some(dir) = saved.shell_dir {
+                    cmd.cwd(dir);
+                }
+                let shell = Panel::new(parent, inst, cmd)?;
                 (Workspace::Shell(Box::new(shell)), Focus::Agent)
             }
             TabKind::Browser => {
                 let env = tabs.iter().find_map(|tab| tab.browser()?.environment());
-                (
-                    Workspace::Browser(Browser::new(parent, inst, env)?),
-                    Focus::Workspace,
-                )
+                let mut browser = Browser::new(parent, inst, env)?;
+                if let Some(url) = saved.url {
+                    browser.restore(url);
+                }
+                (Workspace::Browser(browser), Focus::Workspace)
             }
         };
         if selection != POWERSHELL {
@@ -89,7 +104,7 @@ impl Tab {
             workspace,
             bridge,
             session,
-            ratio: kind.default_ratio(),
+            ratio: saved.ratio,
             focus,
             selection,
         })
@@ -161,7 +176,9 @@ impl Tab {
                 for (req, reply) in self.bridge.requests.try_iter() {
                     s.request(req, reply, &self.session.dir);
                 }
-                s.poll(visible)
+                let deadline = s.poll(visible);
+                s.update_directory();
+                deadline
             }
             Workspace::Browser(b) => {
                 redraw = b.poll(&mut self.focus);
@@ -177,6 +194,9 @@ impl Tab {
             .min();
         if let Some(selection) = self.agent.take_selection() {
             self.selection = selection;
+            redraw = true;
+        }
+        if self.agent.update_directory() && matches!(self.workspace, Workspace::Shell(_)) {
             redraw = true;
         }
         (redraw, deadline)

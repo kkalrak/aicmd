@@ -6,7 +6,7 @@ $file=Join-Path $env:TEMP ("aicmd-browser-"+[guid]::NewGuid()+".txt")
 $env:AICMD_PROBE=$file
 $window=[IntPtr]::Zero
 try {
-    $app=Start-Process -FilePath $Exe -WorkingDirectory $PSScriptRoot -WindowStyle Hidden -PassThru
+    $app=Start-Process -FilePath $Exe -ArgumentList powershell -WorkingDirectory $PSScriptRoot -WindowStyle Hidden -PassThru
     $window=Wait-LauncherCondition { $h=[LauncherProbe]::Find($app.Id); if($h -ne [IntPtr]::Zero -and [LauncherProbe]::Panes($h).Length -eq 2){$h} } 'Missing window'
     foreach($tag in 'first','second'){
         [void][LauncherProbe]::PostMessage($window,0x8014,66,1)

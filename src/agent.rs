@@ -16,22 +16,19 @@ pub struct Session {
     pub pipe: String,
     pub token: String,
 }
+fn random_id() -> Result<String> {
+    let mut bytes = [0; 16];
+    getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!("{e}"))?;
+    Ok(format!("{:032x}", u128::from_be_bytes(bytes)))
+}
 impl Session {
     pub fn new() -> Result<Self> {
-        let id = format!(
-            "aicmd-{:016x}{:016x}",
-            getrandom::u64().map_err(|e| anyhow::anyhow!("{e}"))?,
-            getrandom::u64().map_err(|e| anyhow::anyhow!("{e}"))?
-        );
+        let id = format!("aicmd-{}", random_id()?);
         let dir = env::temp_dir().join(&id);
         fs::create_dir(&dir)?;
         Ok(Self {
             dir,
-            token: format!(
-                "{:016x}{:016x}",
-                getrandom::u64().map_err(|e| anyhow::anyhow!("{e}"))?,
-                getrandom::u64().map_err(|e| anyhow::anyhow!("{e}"))?
-            ),
+            token: random_id()?,
             pipe: format!(r"\\.\pipe\{id}"),
         })
     }
