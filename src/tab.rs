@@ -50,8 +50,7 @@ pub enum Workspace {
 pub struct Tab {
     pub agent: Panel,
     pub workspace: Workspace,
-    bridge: mcp::Bridge,
-    pub session: Session,
+    pub connection: Option<(mcp::Bridge, Session)>,
     pub ratio: i32,
     pub focus: Focus,
     pub selection: usize,
@@ -102,11 +101,23 @@ impl Tab {
         Ok(Self {
             agent,
             workspace,
-            bridge,
-            session,
+            connection: Some((bridge, session)),
             ratio: saved.ratio,
             focus,
             selection,
+        })
+    }
+
+    // Keep both PowerShell panes usable even if the MCP pipe or temp files fail.
+    pub fn basic(parent: HWND, inst: HINSTANCE) -> anyhow::Result<Self> {
+        let panel = || Panel::new(parent, inst, Session::basic_shell()?);
+        Ok(Self {
+            agent: panel()?,
+            workspace: Workspace::Shell(Box::new(panel()?)),
+            connection: None,
+            ratio: TabKind::Shell.default_ratio(),
+            focus: Focus::Agent,
+            selection: POWERSHELL,
         })
     }
 
@@ -173,8 +184,10 @@ impl Tab {
                 if focus == s.hwnd {
                     self.focus = Focus::Workspace;
                 }
-                for (req, reply) in self.bridge.requests.try_iter() {
-                    s.request(req, reply, &self.session.dir);
+                if let Some((bridge, session)) = &self.connection {
+                    for (req, reply) in bridge.requests.try_iter() {
+                        s.request(req, reply, &session.dir);
+                    }
                 }
                 let deadline = s.poll(visible);
                 s.update_directory();
@@ -182,8 +195,10 @@ impl Tab {
             }
             Workspace::Browser(b) => {
                 redraw = b.poll(&mut self.focus);
-                for (req, reply) in self.bridge.requests.try_iter() {
-                    b.request(req, reply);
+                if let Some((bridge, _)) = &self.connection {
+                    for (req, reply) in bridge.requests.try_iter() {
+                        b.request(req, reply);
+                    }
                 }
                 b.idle_deadline()
             }

@@ -14,6 +14,8 @@ Windows용 분할 터미널입니다. 처음 실행하면 양쪽에 빈 PowerShe
 
 인수 없이 실행하면 마지막으로 닫은 창의 탭 순서, 선택한 탭, 분할 비율, 각 PowerShell의 작업 폴더와 브라우저의 HTTP(S) 주소를 복원합니다. 삭제된 폴더는 실행 폴더로 대체합니다. 에이전트, 이전 명령, 작성 중인 입력은 자동으로 실행하거나 복원하지 않습니다.
 
+시작할 때 창을 먼저 표시합니다. 저장된 폴더를 확인하는 동안 Esc를 누르면 이번 창에서 복원을 건너뜁니다. 복원을 건너뛰거나 세션을 읽지 못하면 기존 파일 보호를 위해 해당 창의 자동 저장이 꺼집니다. 임시 파일이나 MCP 연결을 만들지 못하면 기본 PowerShell 모드로 시작하고 에이전트 버튼과 자동 저장을 끕니다. 오류 원인은 창 제목에 표시됩니다.
+
 세션 정보는 `%LOCALAPPDATA%\AiCmd\session.json`에 저장합니다. 변경 사항을 2초마다 확인하고 정상 종료할 때 다시 저장합니다. 웹 주소의 쿼리와 페이지 위치도 파일에 포함됩니다. 사용자명이나 비밀번호가 포함된 URL은 저장하지 않습니다. 초기화하려면 모든 AiCmd 창을 닫고 이 파일을 삭제하세요.
 
 인수를 지정하면 저장된 세션을 읽거나 덮어쓰지 않습니다. `powershell`을 지정하면 현재 폴더에 새 Shell 탭으로 시작합니다. `codex`, `claude`, `opencode`, `pi`를 지정하면 첫 탭 오른쪽에 해당 에이전트의 명령을 미리 입력합니다.
@@ -106,10 +108,13 @@ Enter로 에이전트를 실행하면 CLI가 같은 실행 파일을 `--mcp` 모
 
 ## 빌드 및 검사
 
-Windows x64, Rust MSVC 도구 체인과 Visual Studio C++ 빌드 도구가 필요합니다. Build.ps1은 첫 빌드에서 NuGet의 Microsoft.Windows.Console.ConPTY 패키지를 받아 SHA-256을 확인한 뒤 x64 파일과 라이선스를 `dist`에 복사합니다.
+배포 ZIP에는 x64용 Visual C++ 런타임인 `vcruntime140.dll`과 `vcruntime140_1.dll`도 들어 있습니다. 두 파일을 실행 파일과 같은 폴더에 두세요. WebView2 Runtime은 별도입니다.
+
+Windows x64, Rust MSVC 도구 체인과 Visual Studio C++ 빌드 도구가 필요합니다. 빌드 시 `VCToolsRedistDir` 또는 `vswhere`로 Visual C++ 재배포용 DLL을 찾습니다. Build.ps1은 첫 빌드에서 NuGet의 Microsoft.Windows.Console.ConPTY 패키지를 받아 SHA-256을 확인한 뒤 x64 파일과 라이선스를 `dist`에 복사합니다.
 
 ```powershell
 .\Build.ps1 -Test
+.\Test-Startup.ps1
 ```
 
 WebView2 통합 테스트는 `cargo test --release --locked webview_tabs -- --ignored`로 별도 실행합니다. 로컬 HTTP 페이지를 열어 탭 전환과 닫기를 확인합니다.

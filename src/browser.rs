@@ -660,7 +660,7 @@ mod tests {
             store.save(&app, true).unwrap();
             app.tabs.clear();
             app.active = 0;
-            assert!(store.restore(&mut app));
+            store.load().unwrap().unwrap().apply(&mut app).unwrap();
             assert_eq!(app.tabs.len(), 2);
             assert_eq!(app.active, 1);
             assert_eq!(app.tabs[1].ratio, 650);

@@ -53,12 +53,28 @@ fn web_address(s: &str) -> bool {
 }
 
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
-struct Snapshot {
+pub struct Snapshot {
     active: usize,
     tabs: Vec<SavedTab>,
 }
 
 impl Snapshot {
+    pub fn apply(self, app: &mut App) -> anyhow::Result<()> {
+        let mut selected = 0;
+        let mut failure = None;
+        for (index, tab) in self.tabs.into_iter().enumerate() {
+            match app.open_saved(tab, POWERSHELL) {
+                Ok(()) if index <= self.active => selected = app.active,
+                Ok(()) => (),
+                Err(e) => failure = Some(e),
+            }
+        }
+        if !app.tabs.is_empty() {
+            app.select(selected);
+        }
+        failure.map_or(Ok(()), Err)
+    }
+
     fn capture(app: &App) -> Self {
         let tabs = app
             .tabs
@@ -105,28 +121,18 @@ impl Store {
         Some(Self { path, last: None })
     }
 
-    pub fn restore(&self, app: &mut App) -> bool {
-        let Ok(bytes) = fs::read(&self.path) else {
-            return false;
+    pub fn load(&self) -> anyhow::Result<Option<Snapshot>> {
+        let bytes = match fs::read(&self.path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
         };
-        let Ok(saved) = serde_json::from_slice::<Snapshot>(&bytes) else {
-            return false;
-        };
-        let Ok(fallback) = std::env::current_dir() else {
-            return false;
-        };
-        let mut selected = 0;
-        for (index, mut tab) in saved.tabs.into_iter().enumerate() {
+        let mut saved: Snapshot = serde_json::from_slice(&bytes)?;
+        let fallback = std::env::current_dir()?;
+        for tab in &mut saved.tabs {
             tab.validate(&fallback);
-            if app.open_saved(tab, POWERSHELL).is_ok() && index <= saved.active {
-                selected = app.active;
-            }
         }
-        if app.tabs.is_empty() {
-            return false;
-        }
-        app.select(selected);
-        true
+        Ok(Some(saved))
     }
 
     pub fn save(&mut self, app: &App, closing: bool) -> io::Result<()> {

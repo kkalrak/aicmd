@@ -32,8 +32,9 @@ impl Session {
             pipe: format!(r"\\.\pipe\{id}"),
         })
     }
-    fn powershell(&self) -> Result<CommandBuilder> {
-        let mut cmd = CommandBuilder::new(find("pwsh").unwrap_or_else(|| "powershell.exe".into()));
+    fn powershell() -> Result<CommandBuilder> {
+        // Resolve pwsh on the PTY worker. PATH may contain offline shares.
+        let mut cmd = CommandBuilder::new("pwsh");
         cmd.cwd(env::current_dir()?);
         cmd.env("TERM", "xterm-256color");
         cmd.args(["-NoLogo", "-NoProfile"]);
@@ -41,14 +42,26 @@ impl Session {
         cmd.arg("-NoExit");
         Ok(cmd)
     }
+    pub fn basic_shell() -> Result<CommandBuilder> {
+        let mut cmd = Self::powershell()?;
+        cmd.args([
+            "-Command",
+            r#"function global:prompt {
+            [Console]::Title = "AiLauncherReady|$global:aiSequence|$PWD"
+            $global:aiSequence++
+            "PS $PWD> "
+        }"#,
+        ]);
+        Ok(cmd)
+    }
     pub fn shell(&self) -> Result<CommandBuilder> {
-        let mut cmd = self.powershell()?;
+        let mut cmd = Self::powershell()?;
         cmd.env("AICMD_REQUEST", self.dir.join("request.json"));
         cmd.args(["-Command", include_str!("prompt.ps1")]);
         Ok(cmd)
     }
     pub fn launcher(&self, kind: TabKind) -> Result<CommandBuilder> {
-        let mut cmd = self.powershell()?;
+        let mut cmd = Self::powershell()?;
         let mode = kind.mcp_flag();
         let guide = kind.guide();
         let exe = env::current_exe()?;

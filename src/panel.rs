@@ -547,21 +547,25 @@ impl Panel {
     fn start(hwnd: HWND, cmd: portable_pty::CommandBuilder) -> Self {
         let directory = cmd.get_cwd().map(PathBuf::from).unwrap_or_default();
         let (tx, rx) = mpsc::channel();
-        thread::spawn(move || {
+        let worker = thread::Builder::new().spawn(move || {
             let _ = tx.send(Shell::start(cmd, Size(80, 30)));
             wake();
         });
+        let (loading, status) = match worker {
+            Ok(_) => (Some(rx), "Starting…".into()),
+            Err(e) => (None, e.to_string()),
+        };
         Self {
             hwnd,
             directory,
             console: None,
-            loading: Some(rx),
+            loading,
             queued: None,
             size: Size(80, 30),
             pixels: (1, 1),
             renderer: None,
             dirty: true,
-            status: "Starting…".into(),
+            status,
             startup_text: Vec::new(),
         }
     }
@@ -1114,7 +1118,13 @@ mod tab_tests {
         });
         // A background tab follows its own launcher, independent of the active tab.
         let original = app.tabs[1].folder().into_owned();
-        let dir = app.tabs[0].session.dir.join("한글 작업");
+        let dir = app.tabs[0]
+            .connection
+            .as_ref()
+            .unwrap()
+            .1
+            .dir
+            .join("한글 작업");
         std::fs::create_dir(&dir).unwrap();
         let path = dir.to_string_lossy().replace('\'', "''");
         app.tabs[0]
@@ -1156,7 +1166,7 @@ mod tab_tests {
         store.save(&app, true).unwrap();
         std::fs::remove_dir(dir).unwrap();
         app.tabs.clear();
-        assert!(store.restore(&mut app));
+        store.load().unwrap().unwrap().apply(&mut app).unwrap();
         assert_eq!(app.active, 0);
         assert_eq!(app.tabs.len(), 2);
         assert_eq!(app.tabs[0].folder(), "오른쪽 작업");
@@ -1179,7 +1189,7 @@ mod tab_tests {
             let crate::Workspace::Shell(left) = &mut t.workspace else {
                 panic!()
             };
-            left.request(json!({"name":"shell_run","arguments":{"command":format!("$localValue = {}; $localValue",i+100)}}),tx,&t.session.dir);
+            left.request(json!({"name":"shell_run","arguments":{"command":format!("$localValue = {}; $localValue",i+100)}}),tx,&t.connection.as_ref().unwrap().1.dir);
             replies.push(rx);
         }
         until(&mut app, |a| {
@@ -1252,7 +1262,7 @@ mod tab_tests {
         };
         let r = super::tests::run(
             left.console.as_mut().unwrap(),
-            &t.session,
+            &t.connection.as_ref().unwrap().1,
             "$localValue + 23",
         );
         assert!(r["output"].as_str().unwrap().starts_with("123"));

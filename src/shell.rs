@@ -40,7 +40,12 @@ pub struct Shell {
     resize: SyncSender<Size>,
 }
 impl Shell {
-    pub fn start(cmd: CommandBuilder, size: Size) -> Result<Self> {
+    pub fn start(mut cmd: CommandBuilder, size: Size) -> Result<Self> {
+        if cmd.get_argv().first().is_some_and(|name| name == "pwsh") {
+            cmd.get_argv_mut()[0] = crate::agent::find("pwsh")
+                .unwrap_or_else(|| "powershell.exe".into())
+                .into();
+        }
         let job = job::create()?;
 
         let pair = native_pty_system().openpty(size.pty())?;

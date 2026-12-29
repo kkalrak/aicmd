@@ -83,9 +83,20 @@ fn startup_kind(arg: Option<&str>) -> usize {
     arg.and_then(|s| NAMES.iter().position(|name| name.eq_ignore_ascii_case(s)))
         .unwrap_or(POWERSHELL)
 }
+static AVAILABLE: std::sync::OnceLock<[bool; 4]> = std::sync::OnceLock::new();
 fn installed(i: usize) -> bool {
-    static AVAILABLE: std::sync::OnceLock<[bool; 4]> = std::sync::OnceLock::new();
-    AVAILABLE.get_or_init(|| std::array::from_fn(|n| agent::find(NAMES[n]).is_some()))[i]
+    AVAILABLE.get().is_some_and(|found| found[i])
+}
+fn scan_agents() {
+    let _ = std::thread::Builder::new().spawn(|| {
+        AVAILABLE.get_or_init(|| std::array::from_fn(|n| agent::find(NAMES[n]).is_some()));
+        let h = ROOT.load(Ordering::Relaxed) as HWND;
+        if !h.is_null() {
+            unsafe {
+                PostMessageW(h, WM_APP + 2, 0, 0);
+            }
+        }
+    });
 }
 struct Launcher {
     buttons: [RECT; 4],
@@ -201,6 +212,23 @@ impl App {
         }
         r
     }
+    fn status(&self, text: &str) {
+        unsafe {
+            let dc = GetDC(self.h);
+            let rect = self.rect();
+            fill(dc, rect, 0x17110e);
+            SetBkMode(dc, TRANSPARENT as _);
+            draw_text(dc, text, rect, 0xf6eee4, DT_CENTER | DT_NOPREFIX);
+            ReleaseDC(self.h, dc);
+        }
+    }
+
+    fn notice(&self, text: &str) {
+        unsafe {
+            SetWindowTextW(self.h, wide(&format!("AiCmd — {text}")).as_ptr());
+        }
+    }
+
     fn strip(&self) -> (usize, i32) {
         let width = (self.rect().right - 40).max(90);
         let n = (width / 90).min(self.tabs.len() as i32).max(1);
@@ -224,7 +252,7 @@ impl App {
             for (i, button) in bar.buttons.into_iter().enumerate() {
                 let active = tab.selection == i;
                 fill(dc, button, if active { 0x433c1c } else { 0x362b21 });
-                let color = if !installed(i) {
+                let color = if tab.connection.is_none() || !installed(i) {
                     0x8d8073
                 } else if active {
                     0xc1e76e
@@ -461,7 +489,7 @@ impl App {
                 if !self.drag && y >= 34 && x >= split + 3 {
                     let hit = Launcher::new(split + 3, right)
                         .hit(x, y)
-                        .filter(|&i| installed(i));
+                        .filter(|&i| tab.connection.is_some() && installed(i));
                     if !click {
                         set_cursor(if hit.is_some() { IDC_HAND } else { IDC_ARROW });
                     } else if let Some(i) = hit {
@@ -511,11 +539,55 @@ fn alert(s: &str) {
         );
     }
 }
+// Validate saved paths outside the UI thread. Esc abandons the read without
+// letting this window overwrite the user's last session.
+fn restore_startup(app: &mut App, store: &mut Option<restore::Store>) -> anyhow::Result<bool> {
+    let Some(source) = store.take() else {
+        return Ok(true);
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new().spawn(move || {
+        let result = source.load();
+        let _ = tx.send((source, result));
+        wake();
+    })?;
+    let mut msg = MSG::default();
+    loop {
+        match rx.try_recv() {
+            Ok((source, result)) => {
+                if let Some(saved) = result? {
+                    saved.apply(app)?;
+                }
+                *store = Some(source);
+                return Ok(true);
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                anyhow::bail!("Session reader stopped")
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        }
+        unsafe {
+            if GetMessageW(&mut msg, null_mut(), 0, 0) <= 0 {
+                return Ok(false);
+            }
+            if msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE as usize {
+                app.notice("Session skipped · autosave off");
+                return Ok(true);
+            }
+            if msg.message == WM_APP + 2 {
+                app.status("Restoring session...  Esc: skip");
+            } else {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+}
+
 fn run() -> anyhow::Result<()> {
     unsafe {
         SetProcessDPIAware();
         use windows::Win32::System::Com::*;
-        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
         let inst = GetModuleHandleW(null());
         let cls = wide("AiCmdMain");
         RegisterClassW(&WNDCLASSW {
@@ -542,20 +614,44 @@ fn run() -> anyhow::Result<()> {
         anyhow::ensure!(!h.is_null(), "Window creation failed");
         ROOT.store(h as usize, Ordering::Relaxed);
         let mut app = App::new(h, inst);
+        ShowWindow(h, SW_SHOW);
+        UpdateWindow(h);
+        app.status("Starting AiCmd...");
+        let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok();
+        if let Err(e) = &com {
+            app.notice(&format!("COM initialization failed: {e}"));
+        }
+        scan_agents();
         let arg = std::env::args().nth(1);
         let mut store = if arg.is_none() {
             restore::Store::local()
         } else {
             None
         };
-        if !store.as_ref().is_some_and(|s| s.restore(&mut app)) {
-            app.open(TabKind::Shell, startup_kind(arg.as_deref()))?;
+        match restore_startup(&mut app, &mut store) {
+            Ok(false) => {
+                DestroyWindow(h);
+                if com.is_ok() {
+                    CoUninitialize();
+                }
+                return Ok(());
+            }
+            Err(e) => app.notice(&format!("Session restore failed · autosave off: {e}")),
+            Ok(true) => {}
+        }
+        if app.tabs.is_empty() {
+            app.status("Starting PowerShell...");
+            if let Err(e) = app.open(TabKind::Shell, startup_kind(arg.as_deref())) {
+                store = None;
+                app.notice(&format!("Basic PowerShell · MCP and autosave off: {e}"));
+                app.tabs.push(Tab::basic(h, inst)?);
+                app.select(0);
+            }
         }
         const SAVE_TIMER: usize = 2;
         if store.is_some() {
             SetTimer(h, SAVE_TIMER, 2000, None);
         }
-        ShowWindow(h, SW_SHOW);
         app.focus();
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
@@ -577,7 +673,9 @@ fn run() -> anyhow::Result<()> {
         }
         drop(app);
         DestroyWindow(h);
-        CoUninitialize();
+        if com.is_ok() {
+            CoUninitialize();
+        }
     }
     Ok(())
 }

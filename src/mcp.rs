@@ -84,7 +84,7 @@ impl Bridge {
         let (tx, requests) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         let quit = stop.clone();
-        thread::spawn(move || unsafe {
+        thread::Builder::new().spawn(move || unsafe {
             let handle = file.as_raw_handle();
             while !quit.load(Ordering::Acquire) {
                 if ConnectNamedPipe(handle, null_mut()) == 0
@@ -97,7 +97,7 @@ impl Bridge {
                 }
                 DisconnectNamedPipe(handle);
             }
-        });
+        })?;
         Ok(Self {
             requests,
             name: name.into(),
