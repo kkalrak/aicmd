@@ -112,10 +112,15 @@ Enter로 에이전트를 실행하면 CLI가 같은 실행 파일을 `--mcp` 모
 
 Windows x64, Rust MSVC 도구 체인과 Visual Studio C++ 빌드 도구가 필요합니다. 빌드 시 `VCToolsRedistDir` 또는 `vswhere`로 Visual C++ 재배포용 DLL을 찾습니다. Build.ps1은 첫 빌드에서 NuGet의 Microsoft.Windows.Console.ConPTY 패키지를 받아 SHA-256을 확인한 뒤 x64 파일과 라이선스를 `dist`에 복사합니다.
 
+`cargo build`로 직접 빌드해도 실행 파일 옆에 `conpty.dll`과 `OpenConsole.exe`가 설치됩니다. 두 파일이 없으면 일부 Windows 환경에서 에이전트가 입력창을 고정한 채 출력하는 내용이 스크롤 기록에 남지 않습니다. 런타임 파일이나 라이선스가 누락되면 소스를 수정하지 않아도 다음 빌드에서 복구됩니다. 실행 중인 AiCmd는 같은 내용의 파일을 그대로 사용할 수 있습니다. 실행 파일이나 DLL의 버전이 바뀌면 AiCmd를 종료한 뒤 다시 빌드하세요.
+
 ```powershell
 .\Build.ps1 -Test
 .\Test-Startup.ps1
+.\Test-Runtime.ps1
 ```
+
+`Test-Runtime.ps1`은 별도 빌드 폴더에서 실행 중인 런타임의 재사용과 누락 파일 복구를 확인합니다. `Test-Copy.ps1`은 실제 클립보드와 Codex를 사용해 복사 재시도와 스크롤을 검사합니다. `Test-Launcher.ps1`에서 Codex나 Claude의 로그인, 폴더 신뢰 또는 권한 확인이 필요하면 `-Interactive` 옵션으로 창을 열어 확인할 수 있습니다.
 
 WebView2 통합 테스트는 `cargo test --release --locked webview_tabs -- --ignored`로 별도 실행합니다. 로컬 HTTP 페이지를 열어 탭 전환과 닫기를 확인합니다.
 

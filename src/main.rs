@@ -19,7 +19,14 @@ use windows_sys::Win32::{
     Foundation::*,
     Graphics::Gdi::*,
     System::LibraryLoader::GetModuleHandleW,
-    UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+    UI::{
+        Controls::{
+            BP_PAINTPARAMS, BPBF_TOPDOWNDIB, BeginBufferedPaint, BufferedPaintInit,
+            BufferedPaintUnInit, EndBufferedPaint,
+        },
+        Input::KeyboardAndMouse::*,
+        WindowsAndMessaging::*,
+    },
 };
 static ROOT: AtomicUsize = AtomicUsize::new(0);
 static QUEUED: AtomicBool = AtomicBool::new(false);
@@ -140,6 +147,14 @@ struct App {
     active: usize,
     drag: bool,
     timer: Option<std::time::Instant>,
+    buffered: bool,
+}
+impl Drop for App {
+    fn drop(&mut self) {
+        if self.buffered {
+            unsafe { BufferedPaintUnInit() };
+        }
+    }
 }
 fn set_cursor(cursor: windows_sys::core::PCWSTR) {
     unsafe {
@@ -174,9 +189,8 @@ fn area(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
 }
 fn fill(dc: HDC, r: RECT, rgb: u32) {
     unsafe {
-        let b = CreateSolidBrush(rgb);
-        FillRect(dc, &r, b);
-        DeleteObject(b);
+        SetDCBrushColor(dc, rgb);
+        FillRect(dc, &r, GetStockObject(DC_BRUSH) as _);
     }
 }
 fn label(dc: HDC, text: &str, rect: RECT, color: u32) {
@@ -203,6 +217,7 @@ impl App {
             active: 0,
             drag: false,
             timer: None,
+            buffered: unsafe { BufferedPaintInit() >= 0 },
         }
     }
     fn rect(&self) -> RECT {
@@ -240,14 +255,40 @@ impl App {
     fn draw(&self) {
         let r = self.rect();
         let (first, w) = self.strip();
+        let tab = &self.tabs[self.active];
+        let split = tab.split(r.right);
+        let bar = Launcher::new(split + 3, r.right);
         unsafe {
-            let dc = GetDC(self.h);
+            let screen = GetDC(self.h);
+            // Batch the tab strip and agent buttons into one screen update.
+            // Exclude the workspace below the strip, including its address bar.
+            let mut dc = null_mut();
+            let buffer = if self.buffered {
+                let exclude = area(0, 34, split + 3, bar.bottom);
+                let params = BP_PAINTPARAMS {
+                    cbSize: size_of::<BP_PAINTPARAMS>() as u32,
+                    prcExclude: &exclude,
+                    ..Default::default()
+                };
+                BeginBufferedPaint(
+                    screen,
+                    &RECT {
+                        bottom: bar.bottom,
+                        ..r
+                    },
+                    BPBF_TOPDOWNDIB,
+                    &params,
+                    &mut dc,
+                )
+            } else {
+                0
+            };
+            if buffer == 0 {
+                dc = screen;
+            }
             SetBkMode(dc, TRANSPARENT as _);
             let old = SelectObject(dc, GetStockObject(DEFAULT_GUI_FONT));
             fill(dc, RECT { bottom: 34, ..r }, 0x17110e);
-            let tab = &self.tabs[self.active];
-            let split = tab.split(r.right);
-            let bar = Launcher::new(split + 3, r.right);
             fill(dc, area(split + 3, 34, r.right, bar.bottom), 0x1e1510);
             for (i, button) in bar.buttons.into_iter().enumerate() {
                 let active = tab.selection == i;
@@ -260,14 +301,6 @@ impl App {
                     0xf6eee4
                 };
                 draw_text(dc, LAUNCH_LABELS[i], button, color, DT_CENTER);
-            }
-            fill(
-                dc,
-                area(split - 3, 34, split + 3, r.bottom),
-                if self.drag { 0xc1e76e } else { 0x362b21 },
-            );
-            if let Some(b) = tab.browser() {
-                b.draw(dc, split - 3);
             }
             let mut x = 0;
             for (i, t) in self.tabs.iter().enumerate().skip(first) {
@@ -292,7 +325,21 @@ impl App {
             }
             label(dc, "＋", area(x + 10, 0, x + 38, 34), 0xc1e76e);
             SelectObject(dc, old);
-            ReleaseDC(self.h, dc);
+            if buffer != 0 {
+                EndBufferedPaint(buffer, 1);
+            }
+            fill(
+                screen,
+                area(split - 3, 34, split + 3, r.bottom),
+                if self.drag { 0xc1e76e } else { 0x362b21 },
+            );
+            if let Some(b) = tab.browser() {
+                SetBkMode(screen, TRANSPARENT as _);
+                let old = SelectObject(screen, GetStockObject(DEFAULT_GUI_FONT));
+                b.draw(screen, split - 3);
+                SelectObject(screen, old);
+            }
+            ReleaseDC(self.h, screen);
         }
     }
     fn layout(&mut self) {

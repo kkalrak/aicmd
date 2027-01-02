@@ -488,6 +488,7 @@ pub struct Panel {
     console: Option<Console>,
     loading: Option<mpsc::Receiver<anyhow::Result<Shell>>>,
     size: Size,
+    position: (i32, i32),
     pixels: (u32, u32),
     renderer: Option<Renderer>,
     dirty: bool,
@@ -562,6 +563,7 @@ impl Panel {
             loading,
             queued: None,
             size: Size(80, 30),
+            position: (0, 0),
             pixels: (1, 1),
             renderer: None,
             dirty: true,
@@ -574,17 +576,26 @@ impl Panel {
     pub fn transfer_view(&mut self, next: &mut Self) {
         std::mem::swap(&mut self.hwnd, &mut next.hwnd);
         std::mem::swap(&mut self.renderer, &mut next.renderer);
+        std::mem::swap(&mut self.position, &mut next.position);
         std::mem::swap(&mut self.pixels, &mut next.pixels);
         next.dirty = true;
     }
     pub fn layout(&mut self, x: i32, y: i32, w: i32, h: i32) {
         let w = w.max(1);
         let h = h.max(1);
+        // Switching between equal splits reuses the already positioned HWND.
+        // The incoming tab's PTY and grid can still need resizing below.
+        let resized = self.pixels != (w as u32, h as u32);
         unsafe {
-            MoveWindow(self.hwnd, x, y, w, h, 1);
-            ShowWindow(self.hwnd, SW_SHOWNA);
+            if resized || self.position != (x, y) {
+                MoveWindow(self.hwnd, x, y, w, h, 1);
+                self.position = (x, y);
+            }
+            if GetWindowLongW(self.hwnd, GWL_STYLE) as u32 & WS_VISIBLE == 0 {
+                ShowWindow(self.hwnd, SW_SHOWNA);
+            }
         }
-        if self.pixels != (w as u32, h as u32) {
+        if resized {
             self.pixels = (w as u32, h as u32);
             if let Some(r) = &self.renderer
                 && r.resize(w as u32, h as u32).is_err()
@@ -825,8 +836,9 @@ impl Panel {
                 return true;
             }
             if let Some(text) = c.term.selection_to_string().filter(|s| !s.is_empty()) {
-                copy(self.hwnd, &text);
-                c.term.selection = None;
+                if copy(self.hwnd, &text) {
+                    c.term.selection = None;
+                }
                 return true;
             }
             // Forward each press immediately, without a second WM_CHAR from TranslateMessage.
@@ -873,11 +885,39 @@ impl Panel {
         true
     }
 }
-fn clipboard(hwnd: HWND) -> Option<String> {
-    unsafe {
-        if OpenClipboard(hwnd) == 0 {
-            return None;
+struct Clipboard;
+
+impl Clipboard {
+    // Clipboard listeners can briefly hold the clipboard after a copy.
+    // Bound the UI wait and abandon the request if the contents changed.
+    fn open(hwnd: HWND) -> Option<Self> {
+        unsafe {
+            let sequence = GetClipboardSequenceNumber();
+            for attempt in 0..4 {
+                if attempt > 0 {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                if OpenClipboard(hwnd) != 0 {
+                    let clipboard = Self;
+                    return (GetClipboardSequenceNumber() == sequence).then_some(clipboard);
+                }
+            }
+            None
         }
+    }
+}
+
+impl Drop for Clipboard {
+    fn drop(&mut self) {
+        unsafe {
+            CloseClipboard();
+        }
+    }
+}
+
+fn clipboard(hwnd: HWND) -> Option<String> {
+    let _clipboard = Clipboard::open(hwnd)?;
+    unsafe {
         let h = GetClipboardData(13);
         let mut text = None;
         if !h.is_null() {
@@ -889,7 +929,6 @@ fn clipboard(hwnd: HWND) -> Option<String> {
                 GlobalUnlock(h);
             }
         }
-        CloseClipboard();
         text
     }
 }
@@ -901,25 +940,26 @@ impl Drop for Panel {
         }
     }
 }
-fn copy(hwnd: HWND, s: &str) {
+fn copy(hwnd: HWND, s: &str) -> bool {
     let data = wide(s);
+    let Some(_clipboard) = Clipboard::open(hwnd) else {
+        return false;
+    };
     unsafe {
-        if OpenClipboard(hwnd) == 0 {
-            return;
-        }
         let h = GlobalAlloc(GMEM_MOVEABLE, data.len() * 2);
-        if !h.is_null() {
-            let p = GlobalLock(h).cast::<u16>();
-            if !p.is_null() {
-                std::ptr::copy_nonoverlapping(data.as_ptr(), p, data.len());
-                GlobalUnlock(h);
-                EmptyClipboard();
-            }
-            if p.is_null() || SetClipboardData(13, h).is_null() {
-                GlobalFree(h);
+        if h.is_null() {
+            return false;
+        }
+        let p = GlobalLock(h).cast::<u16>();
+        if !p.is_null() {
+            std::ptr::copy_nonoverlapping(data.as_ptr(), p, data.len());
+            GlobalUnlock(h);
+            if EmptyClipboard() != 0 && !SetClipboardData(13, h).is_null() {
+                return true;
             }
         }
-        CloseClipboard();
+        GlobalFree(h);
+        false
     }
 }
 
@@ -955,6 +995,25 @@ mod tests {
         let result = rx.recv().unwrap();
         eprintln!("{result}");
         result
+    }
+    #[test]
+    fn launcher_wheel_recovers_lines_above_fixed_prompt() {
+        let session = Session::new().unwrap();
+        let size = Size(88, 25);
+        let mut c = Console::new(
+            Shell::start(session.launcher(crate::TabKind::Shell).unwrap(), size).unwrap(),
+            size,
+        );
+        pump(&mut c, |c| c.ready);
+        // Inline agents scroll the top region while keeping the prompt fixed.
+        c.send("$e=[char]27; [Console]::Write(\"$e[2J$e[1;20r$e[1;1H\"); 1..40 | ForEach-Object { [Console]::WriteLine(\"row-$_\") }; [Console]::Write(\"$e[r$e[22;1Hdraft\")\r");
+        pump(&mut c, |c| c.ready && c.screen()["lines"][21] == "draft");
+        let bottom = c.screen()["lines"].clone();
+        assert_eq!(bottom[0], "row-22");
+        c.wheel(120, PAD, PAD);
+        assert_eq!(c.screen()["lines"][0], "row-19");
+        c.wheel(-120, PAD, PAD);
+        assert_eq!(c.screen()["lines"], bottom);
     }
     #[test]
     fn wheel_preserves_draft_and_never_sends_arrows() {

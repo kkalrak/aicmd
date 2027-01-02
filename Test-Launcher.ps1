@@ -1,4 +1,4 @@
-param([string]$Exe = "$PSScriptRoot\dist\aicmd.exe")
+param([string]$Exe = "$PSScriptRoot\dist\aicmd.exe", [switch]$Interactive)
 $ErrorActionPreference="Stop"
 . "$PSScriptRoot\Test-Window.ps1"
 function Read-LeftState([string]$prefix){
@@ -14,7 +14,8 @@ $previous=$env:AICMD_PROBE
 $env:AICMD_PROBE=$file
 try {
     foreach($kind in 'codex','claude'){
-        $process=Start-Process -FilePath $Exe -ArgumentList $kind -WindowStyle Hidden -PassThru
+        $style=if($Interactive){'Normal'}else{'Hidden'}
+        $process=Start-Process -FilePath $Exe -ArgumentList $kind -WindowStyle $style -PassThru
         $window=[IntPtr]::Zero
         try {
             $window=Wait-LauncherCondition { $h=[LauncherProbe]::Find($process.Id); if($h -ne [IntPtr]::Zero -and [LauncherProbe]::Panes($h).Length -eq 2){$h} } 'Missing panes'
@@ -38,10 +39,14 @@ try {
             [LauncherProbe]::TypeLine($right,'')
             $agent=Wait-LauncherCondition { Get-RunningAgent "^$kind.*\.exe$" } "$kind did not start on Enter"
             if($agent.CommandLine -notmatch 'dangerously-'){throw 'Missing YOLO'}
+            $reason="$kind MCP did not start"
+            if(!$Interactive){
+                $reason+='. Run Test-Launcher.ps1 -Interactive to check for a sign-in, folder trust or permission prompt.'
+            }
             $server=Wait-LauncherCondition {
                 Get-CimInstance Win32_Process -Filter "ParentProcessId=$($agent.ProcessId) AND Name='aicmd.exe'" |
                     Where-Object CommandLine -Match '--mcp' | Select-Object -First 1
-            } "$kind MCP did not start"
+            } $reason
             $after=Read-LeftState ''
             if($state -ne $after){throw "Lost left shell $after"}
             "Enter: $kind PID $($agent.ProcessId), left PID/variable=$after, MCP=$($server.ProcessId)"
